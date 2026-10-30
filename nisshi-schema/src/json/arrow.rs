@@ -15,7 +15,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{any::type_name_of_val, sync::Arc};
+use std::{
+    any::{Any, type_name_of_val},
+    sync::Arc,
+};
 
 use crate::{
     ARROW_LIST_FIELD_NAME, AsArrow, Error, Result,
@@ -127,6 +130,86 @@ impl Schema {
         .inspect_err(|err| error!(?err, ?path))
     }
 
+    fn kind_schema(&self, kind: MessageKind) -> Option<&Value> {
+        self.schema
+            .get("properties")
+            .and_then(|properties| properties.get(kind.as_ref()))
+    }
+
+    /// The Arrow type of a column, taken from its JSON Schema node so that it
+    /// does not depend on which values happen to be in the batch. Values are
+    /// only used to infer the type of a node that declares no usable `type`.
+    fn schema_data_type(
+        &self,
+        path: &[&str],
+        schema: Option<&Value>,
+        values: &[&Value],
+    ) -> Result<DataType> {
+        match schema
+            .and_then(|schema| schema.get("type"))
+            .and_then(Value::as_str)
+        {
+            Some("string") => return Ok(DataType::Utf8),
+            Some("integer") => return Ok(DataType::Int64),
+            Some("number") => return Ok(DataType::Float64),
+            Some("boolean") => return Ok(DataType::Boolean),
+
+            Some("object") => {
+                if let Some(properties) = schema
+                    .and_then(|schema| schema.get("properties"))
+                    .and_then(Value::as_object)
+                {
+                    return properties
+                        .iter()
+                        .map(|(name, property)| {
+                            let values = values
+                                .iter()
+                                .filter_map(|value| value.get(name.as_str()))
+                                .collect::<Vec<_>>();
+
+                            self.schema_data_type(
+                                &append_path(path, name)[..],
+                                Some(property),
+                                &values[..],
+                            )
+                            .map(|data_type| self.new_field(path, name, data_type))
+                        })
+                        .collect::<Result<Vec<_>>>()
+                        .map(Fields::from)
+                        .map(DataType::Struct);
+                }
+            }
+
+            Some("array") => {
+                if let Some(items) = schema.and_then(|schema| schema.get("items")) {
+                    let values = values
+                        .iter()
+                        .filter_map(|value| value.as_array())
+                        .flatten()
+                        .collect::<Vec<_>>();
+
+                    return self
+                        .schema_data_type(
+                            &append_path(path, ARROW_LIST_FIELD_NAME)[..],
+                            Some(items),
+                            &values[..],
+                        )
+                        .map(|data_type| {
+                            DataType::List(FieldRef::new(self.new_list_field(path, data_type)))
+                        });
+                }
+            }
+
+            _ => (),
+        }
+
+        let values = values
+            .iter()
+            .map(|value| (*value).clone())
+            .collect::<Vec<_>>();
+        self.common_data_type(path, &values[..])
+    }
+
     fn common_data_type(&self, path: &[&str], values: &[Value]) -> Result<DataType> {
         debug!(?path, values = values.len());
 
@@ -201,6 +284,60 @@ fn append_path<'a>(path: &[&'a str], name: &'a str) -> Vec<&'a str> {
     path
 }
 
+/// Appends a null to a builder of the given type. A struct also needs a null in
+/// each of its children to keep their lengths in step.
+fn append_null(data_type: &DataType, builder: &mut dyn Any) -> Result<()> {
+    match data_type {
+        DataType::Null => builder
+            .downcast_mut::<NullBuilder>()
+            .ok_or(Error::Downcast)
+            .map(|builder| builder.append_null()),
+
+        DataType::Boolean => builder
+            .downcast_mut::<BooleanBuilder>()
+            .ok_or(Error::Downcast)
+            .map(|builder| builder.append_null()),
+
+        DataType::Int64 => builder
+            .downcast_mut::<Int64Builder>()
+            .ok_or(Error::Downcast)
+            .map(|builder| builder.append_null()),
+
+        DataType::Float64 => builder
+            .downcast_mut::<Float64Builder>()
+            .ok_or(Error::Downcast)
+            .map(|builder| builder.append_null()),
+
+        DataType::Utf8 => builder
+            .downcast_mut::<StringBuilder>()
+            .ok_or(Error::Downcast)
+            .map(|builder| builder.append_null()),
+
+        DataType::List(_) => builder
+            .downcast_mut::<ListBuilder<Box<dyn ArrayBuilder>>>()
+            .ok_or(Error::Downcast)
+            .map(|builder| builder.append_null()),
+
+        DataType::Struct(fields) => {
+            let builder = builder
+                .downcast_mut::<StructBuilder>()
+                .ok_or(Error::Downcast)?;
+
+            for (index, field) in fields.iter().enumerate() {
+                append_null(
+                    field.data_type(),
+                    builder.field_builders_mut()[index].as_any_mut(),
+                )?;
+            }
+
+            builder.append_null();
+            Ok(())
+        }
+
+        _ => unimplemented!("unexpected: {}", type_name_of_val(data_type)),
+    }
+}
+
 fn append_list_builder(
     element: Arc<Field>,
     items: Vec<Value>,
@@ -210,10 +347,7 @@ fn append_list_builder(
 
     for item in items {
         match (element.data_type(), item) {
-            (_, Value::Null) => values
-                .downcast_mut::<NullBuilder>()
-                .ok_or(Error::Downcast)
-                .map(|builder| builder.append_null())?,
+            (data_type, Value::Null) => append_null(data_type, values)?,
 
             (_, Value::Bool(value)) => values
                 .downcast_mut::<BooleanBuilder>()
@@ -244,7 +378,7 @@ fn append_list_builder(
                 })
                 .inspect_err(|err| error!(?err))?,
 
-            (DataType::Float64, Value::Number(value)) if value.is_f64() => values
+            (DataType::Float64, Value::Number(value)) => values
                 .downcast_mut::<Float64Builder>()
                 .ok_or(Error::Downcast)
                 .map(|builder| {
@@ -295,11 +429,9 @@ fn append_struct_builder(
     for (index, field) in fields.iter().enumerate() {
         if let Some(value) = object.remove(field.name()) {
             match (field.data_type(), value) {
-                (_, Value::Null) => builder
-                    .field_builder::<NullBuilder>(index)
-                    .ok_or(Error::Downcast)
-                    .map(|builder| builder.append_null())
-                    .inspect_err(|err| error!(?err))?,
+                (data_type, Value::Null) => {
+                    append_null(data_type, builder.field_builders_mut()[index].as_any_mut())?
+                }
 
                 (_, Value::Bool(value)) => builder
                     .field_builder::<BooleanBuilder>(index)
@@ -330,7 +462,7 @@ fn append_struct_builder(
                         }
                     })?,
 
-                (DataType::Float64, Value::Number(value)) if value.is_f64() => builder
+                (DataType::Float64, Value::Number(value)) => builder
                     .field_builder::<Float64Builder>(index)
                     .ok_or(Error::Downcast)
                     .map(|builder| {
@@ -364,7 +496,16 @@ fn append_struct_builder(
                     crate::json_kind(&value),
                 ))?,
             }
+        } else {
+            append_null(
+                field.data_type(),
+                builder.field_builders_mut()[index].as_any_mut(),
+            )?
         }
+    }
+
+    if let Some(name) = object.keys().next() {
+        return Err(Error::Message(format!("undeclared field: {name}")));
     }
 
     builder.append(true);
@@ -376,6 +517,8 @@ fn append(field: &Field, value: Value, builder: &mut dyn ArrayBuilder) -> Result
     debug!(?field, builder = type_name_of_val(builder));
 
     match (field.data_type(), value) {
+        (data_type, Value::Null) => append_null(data_type, builder.as_any_mut()),
+
         (DataType::Null, _) => builder
             .as_any_mut()
             .downcast_mut::<NullBuilder>()
@@ -413,7 +556,7 @@ fn append(field: &Field, value: Value, builder: &mut dyn ArrayBuilder) -> Result
                 }
             }),
 
-        (DataType::Float64, Value::Number(value)) if value.is_f64() => builder
+        (DataType::Float64, Value::Number(value)) => builder
             .as_any_mut()
             .downcast_mut::<Float64Builder>()
             .ok_or(Error::Downcast)
@@ -477,7 +620,11 @@ impl AsArrow for Schema {
                 })
                 .unwrap_or(json!({"partition": partition}));
 
-            let data_type = self.common_data_type(&[MessageKind::Meta.as_ref()], &[meta][..])?;
+            let data_type = self.schema_data_type(
+                &[MessageKind::Meta.as_ref()],
+                self.kind_schema(MessageKind::Meta),
+                &[&meta][..],
+            )?;
 
             debug!(?data_type);
             builders.push(self.data_type_builder(&[MessageKind::Meta.as_ref()], &data_type));
@@ -500,8 +647,12 @@ impl AsArrow for Schema {
                 if values.is_empty() {
                     Ok(None)
                 } else {
-                    self.common_data_type(&[MessageKind::Key.as_ref()], values.as_slice())
-                        .map(Some)
+                    self.schema_data_type(
+                        &[MessageKind::Key.as_ref()],
+                        self.kind_schema(MessageKind::Key),
+                        &values.iter().collect::<Vec<_>>()[..],
+                    )
+                    .map(Some)
                 }
             })
             .inspect(|data_type| debug!(?data_type))?
@@ -526,8 +677,12 @@ impl AsArrow for Schema {
                 if values.is_empty() {
                     Ok(None)
                 } else {
-                    self.common_data_type(&[MessageKind::Value.as_ref()], values.as_slice())
-                        .map(Some)
+                    self.schema_data_type(
+                        &[MessageKind::Value.as_ref()],
+                        self.kind_schema(MessageKind::Value),
+                        &values.iter().collect::<Vec<_>>()[..],
+                    )
+                    .map(Some)
                 }
             })
             .inspect(|data_type| debug!(?data_type))?
@@ -792,12 +947,12 @@ mod tests {
         let pretty_results = pretty_format_batches(&results)?.to_string();
 
         let expected = vec![
-            "+-------------------------------------------------------------------------------------+-------+-----------------------------------------+",
-            "| meta                                                                                | key   | value                                   |",
-            "+-------------------------------------------------------------------------------------+-------+-----------------------------------------+",
-            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 12321 | {email: alice@example.com, name: alice} |",
-            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 32123 | {email: bob@example.com, name: bob}     |",
-            "+-------------------------------------------------------------------------------------+-------+-----------------------------------------+",
+            "+-------------------------------------------------------------------------------------+---------+-----------------------------------------+",
+            "| meta                                                                                | key     | value                                   |",
+            "+-------------------------------------------------------------------------------------+---------+-----------------------------------------+",
+            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 12321.0 | {email: alice@example.com, name: alice} |",
+            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 32123.0 | {email: bob@example.com, name: bob}     |",
+            "+-------------------------------------------------------------------------------------+---------+-----------------------------------------+",
         ];
 
         assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
@@ -941,13 +1096,13 @@ mod tests {
         let pretty_results = pretty_format_batches(&results)?.to_string();
 
         let expected = vec![
-            "+-------------------------------------------------------------------------------------+-------+",
-            "| meta                                                                                | key   |",
-            "+-------------------------------------------------------------------------------------+-------+",
-            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 12321 |",
-            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 23432 |",
-            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 34543 |",
-            "+-------------------------------------------------------------------------------------+-------+",
+            "+-------------------------------------------------------------------------------------+---------+",
+            "| meta                                                                                | key     |",
+            "+-------------------------------------------------------------------------------------+---------+",
+            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 12321.0 |",
+            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 23432.0 |",
+            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 34543.0 |",
+            "+-------------------------------------------------------------------------------------+---------+",
         ];
 
         assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
@@ -1012,12 +1167,12 @@ mod tests {
         let pretty_results = pretty_format_batches(&results)?.to_string();
 
         let expected = vec![
-            "+-------------------------------------------------------------------------------------+-------+-------------------+",
-            "| meta                                                                                | key   | value             |",
-            "+-------------------------------------------------------------------------------------+-------+-------------------+",
-            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 12321 | alice@example.com |",
-            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 32123 | bob@example.com   |",
-            "+-------------------------------------------------------------------------------------+-------+-------------------+",
+            "+-------------------------------------------------------------------------------------+---------+-------------------+",
+            "| meta                                                                                | key     | value             |",
+            "+-------------------------------------------------------------------------------------+---------+-------------------+",
+            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 12321.0 | alice@example.com |",
+            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 32123.0 | bob@example.com   |",
+            "+-------------------------------------------------------------------------------------+---------+-------------------+",
         ];
 
         assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
@@ -1085,12 +1240,12 @@ mod tests {
         let pretty_results = pretty_format_batches(&results)?.to_string();
 
         let expected = vec![
-            "+-------------------------------------------------------------------------------------+-------+-----------+",
-            "| meta                                                                                | key   | value     |",
-            "+-------------------------------------------------------------------------------------+-------+-----------+",
-            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 12321 | [a, b, c] |",
-            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 32123 | [p, q, r] |",
-            "+-------------------------------------------------------------------------------------+-------+-----------+",
+            "+-------------------------------------------------------------------------------------+---------+-----------+",
+            "| meta                                                                                | key     | value     |",
+            "+-------------------------------------------------------------------------------------+---------+-----------+",
+            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 12321.0 | [a, b, c] |",
+            "| {day: 13, month: 2, partition: 0, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 32123.0 | [p, q, r] |",
+            "+-------------------------------------------------------------------------------------+---------+-----------+",
         ];
 
         assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
@@ -1269,6 +1424,233 @@ mod tests {
         ];
 
         assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
+
+        Ok(())
+    }
+
+    #[cfg(feature = "iceberg")]
+    fn schema_with_value(value: Value) -> Result<Schema> {
+        serde_json::to_vec(&json!({"type": "object", "properties": {"value": value}}))
+            .map_err(Into::into)
+            .map(Bytes::from)
+            .and_then(Schema::try_from)
+    }
+
+    #[cfg(feature = "iceberg")]
+    async fn values_as_arrow(schema: &Schema, values: &[Value]) -> Result<RecordBatch> {
+        let mut batch = Batch::builder().base_timestamp(1_234_567_890 * 1_000);
+
+        for value in values {
+            batch = batch.record(
+                Record::builder()
+                    .value(serde_json::to_vec(value).map(Bytes::from).map(Into::into)?),
+            );
+        }
+
+        schema
+            .as_arrow("t", 0, &batch.build()?, LakeHouseType::Parquet)
+            .await
+    }
+
+    #[cfg(feature = "iceberg")]
+    fn value_column(record_batch: &RecordBatch, name: &str) -> arrow::array::ArrayRef {
+        use arrow::array::AsArray;
+
+        record_batch
+            .column_by_name("value")
+            .expect("value column")
+            .as_struct()
+            .column_by_name(name)
+            .expect("field")
+            .clone()
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "iceberg")]
+    async fn number_is_float64_whatever_the_values() -> Result<()> {
+        use arrow::{array::AsArray, datatypes::Float64Type};
+
+        let _guard = init_tracing()?;
+
+        let schema =
+            schema_with_value(json!({"type": "object", "properties": {"n": {"type": "number"}}}))?;
+
+        let record_batch =
+            values_as_arrow(&schema, &[json!({"n": 100}), json!({"n": 100.5})]).await?;
+
+        let n = value_column(&record_batch, "n");
+        assert_eq!(&DataType::Float64, n.data_type());
+        assert_eq!(
+            vec![Some(100.0), Some(100.5)],
+            n.as_primitive::<Float64Type>().iter().collect::<Vec<_>>()
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "iceberg")]
+    async fn integer_stays_int64() -> Result<()> {
+        use arrow::{array::AsArray, datatypes::Int64Type};
+
+        let _guard = init_tracing()?;
+
+        let schema =
+            schema_with_value(json!({"type": "object", "properties": {"n": {"type": "integer"}}}))?;
+
+        let record_batch = values_as_arrow(&schema, &[json!({"n": 1}), json!({"n": -2})]).await?;
+
+        let n = value_column(&record_batch, "n");
+        assert_eq!(&DataType::Int64, n.data_type());
+        assert_eq!(
+            vec![Some(1), Some(-2)],
+            n.as_primitive::<Int64Type>().iter().collect::<Vec<_>>()
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "iceberg")]
+    async fn null_and_string_share_one_utf8_column() -> Result<()> {
+        use arrow::array::AsArray;
+
+        let _guard = init_tracing()?;
+
+        let schema =
+            schema_with_value(json!({"type": "object", "properties": {"s": {"type": "string"}}}))?;
+
+        let record_batch =
+            values_as_arrow(&schema, &[json!({"s": null}), json!({"s": "abc"})]).await?;
+
+        let s = value_column(&record_batch, "s");
+        assert_eq!(&DataType::Utf8, s.data_type());
+        assert_eq!(
+            vec![None, Some("abc")],
+            s.as_string::<i32>().iter().collect::<Vec<_>>()
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "iceberg")]
+    async fn absent_field_is_null() -> Result<()> {
+        use arrow::array::AsArray;
+
+        let _guard = init_tracing()?;
+
+        let schema = schema_with_value(json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}, "b": {"type": "integer"}}
+        }))?;
+
+        let record_batch = values_as_arrow(
+            &schema,
+            &[json!({"a": "x", "b": 1}), json!({"a": "y"}), json!({})],
+        )
+        .await?;
+
+        assert_eq!(3, record_batch.num_rows());
+        assert_eq!(
+            vec![Some("x"), Some("y"), None],
+            value_column(&record_batch, "a")
+                .as_string::<i32>()
+                .iter()
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(2, value_column(&record_batch, "b").null_count());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "iceberg")]
+    async fn all_null_optional_field_has_a_type_iceberg_accepts() -> Result<()> {
+        let _guard = init_tracing()?;
+
+        let schema = schema_with_value(json!({
+            "type": "object",
+            "properties": {"s": {"type": "string"}, "n": {"type": "number"}}
+        }))?;
+
+        let record_batch = values_as_arrow(
+            &schema,
+            &[json!({"s": null}), json!({"n": null}), json!({})],
+        )
+        .await?;
+
+        assert_eq!(
+            &DataType::Utf8,
+            value_column(&record_batch, "s").data_type()
+        );
+        assert_eq!(
+            &DataType::Float64,
+            value_column(&record_batch, "n").data_type()
+        );
+
+        let iceberg_schema = IcebergSchema::try_from(record_batch.schema().as_ref())?;
+        assert!(iceberg_schema.field_by_name("value").is_some());
+
+        let data_files = iceberg_write(record_batch).await?;
+        assert_eq!(3, data_files[0].record_count());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "iceberg")]
+    async fn nested_object_and_array_of_strings() -> Result<()> {
+        use arrow::array::{Array, AsArray};
+
+        let _guard = init_tracing()?;
+
+        let schema = schema_with_value(json!({
+            "type": "object",
+            "properties": {
+                "user": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "age": {"type": "integer"}
+                    }
+                },
+                "tags": {"type": "array", "items": {"type": "string"}}
+            }
+        }))?;
+
+        let record_batch = values_as_arrow(
+            &schema,
+            &[
+                json!({"user": {"name": "alice", "age": 3}, "tags": ["a", "b"]}),
+                json!({"user": {"name": "bob"}}),
+                json!({"tags": []}),
+            ],
+        )
+        .await?;
+
+        let user = value_column(&record_batch, "user");
+        let user = user.as_struct();
+        assert_eq!(
+            vec![Some("alice"), Some("bob"), None],
+            user.column_by_name("name")
+                .expect("name")
+                .as_string::<i32>()
+                .iter()
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(2, user.column_by_name("age").expect("age").null_count());
+        assert_eq!(1, user.null_count());
+
+        let tags = value_column(&record_batch, "tags");
+        let tags = tags.as_list::<i32>();
+        assert_eq!(&DataType::Utf8, tags.values().data_type());
+        assert_eq!(2, tags.value(0).len());
+        assert!(tags.is_null(1));
+        assert_eq!(0, tags.value(2).len());
+
+        let data_files = iceberg_write(record_batch).await?;
+        assert_eq!(3, data_files[0].record_count());
 
         Ok(())
     }

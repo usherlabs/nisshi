@@ -40,6 +40,9 @@ pub struct Schema {
 
     #[allow(dead_code)]
     ids: BTreeMap<String, i32>,
+
+    #[allow(dead_code)]
+    schema: Value,
 }
 
 #[derive(Copy, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -129,7 +132,12 @@ impl TryFrom<Bytes> for Schema {
         let ids = field_ids(&schema);
         debug!(?ids);
 
-        Ok(Self { key, value, ids })
+        Ok(Self {
+            key,
+            value,
+            ids,
+            schema,
+        })
     }
 }
 
