@@ -402,6 +402,12 @@ pub(super) enum Lake {
         /// Bearer token that authenticates Iceberg REST catalog requests
         #[arg(long, env = "ICEBERG_CATALOG_TOKEN", hide_env_values = true)]
         catalog_token: Option<RedactedToken>,
+
+        /// Write the fields of each record's value as top-level table columns, next to
+        /// `meta` and `key`, instead of in the nested `value` column. Topics need a JSON Schema.
+        /// Fields declared as `type: string` with `format: date-time` become timestamps.
+        #[arg(long, env = "ICEBERG_FLAT_COLUMNS")]
+        flat_columns: bool,
     },
 
     /// Schema topics are written as Delta Lake tables
@@ -566,6 +572,7 @@ impl Arg {
                 namespace,
                 warehouse,
                 catalog_token,
+                flat_columns,
             }) => Some(
                 nisshi_schema::lake::House::iceberg()
                     .location(location.into_inner())
@@ -578,6 +585,7 @@ impl Arg {
                     .namespace(namespace)
                     .warehouse(warehouse)
                     .catalog_token(catalog_token.map(RedactedToken::into_inner))
+                    .flat_columns(flat_columns)
                     .build()
                     .await?,
             ),
@@ -1396,6 +1404,8 @@ mod tests {
                     catalog: "http://localhost:8181/".parse().expect("valid url"),
                     namespace: None,
                     warehouse: None,
+                    catalog_token: None,
+                    flat_columns: false,
                 }
             }
         }
@@ -1487,6 +1497,38 @@ mod tests {
         .expect("--schema-registry given after the subcommand must parse");
 
         assert!(arg.schema_registry.is_some());
+    }
+
+    #[cfg(feature = "iceberg")]
+    mod flat_columns {
+        use clap::Parser as _;
+
+        use super::super::{Arg, Lake};
+
+        fn flat_columns(extra: &[&str]) -> bool {
+            let args = ["nisshi", "iceberg", "--location", "file://./lake"]
+                .into_iter()
+                .chain(["--catalog", "http://localhost:8181/"])
+                .chain(extra.iter().copied());
+
+            match Arg::try_parse_from(args)
+                .unwrap_or_else(|error| panic!("parse: {error}"))
+                .command
+            {
+                Some(Lake::Iceberg { flat_columns, .. }) => flat_columns,
+                other => panic!("expected iceberg command, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn nested_value_column_is_the_default() {
+            assert!(!flat_columns(&[]));
+        }
+
+        #[test]
+        fn flag_turns_on_flat_columns() {
+            assert!(flat_columns(&["--flat-columns"]));
+        }
     }
 
     #[cfg(feature = "iceberg")]

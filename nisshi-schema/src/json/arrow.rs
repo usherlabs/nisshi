@@ -28,10 +28,12 @@ use crate::{
 
 use arrow::{
     array::{
-        ArrayBuilder, BooleanBuilder, Float64Builder, Int64Builder, ListBuilder, NullBuilder,
-        StringBuilder, StructBuilder,
+        Array, ArrayBuilder, ArrayRef, BooleanBuilder, Float64Builder, Int64Builder, ListBuilder,
+        NullBuilder, StringBuilder, StructArray, StructBuilder, make_array,
     },
-    datatypes::{DataType, Field, FieldRef, Fields, Schema as ArrowSchema},
+    buffer::NullBuffer,
+    compute::{CastOptions, cast_with_options},
+    datatypes::{DataType, Field, FieldRef, Fields, Schema as ArrowSchema, TimeUnit},
     record_batch::RecordBatch,
 };
 
@@ -763,6 +765,116 @@ impl AsArrow for Schema {
     }
 }
 
+/// The Arrow type of a `type: string` column with `format: date-time`. The time zone is
+/// spelled as Iceberg spells it for `timestamptz`, so the column is written as that type.
+fn timestamp_data_type() -> DataType {
+    DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into()))
+}
+
+/// Gives `column` a null wherever `nulls` has one, as the children of a null struct are
+/// not null themselves.
+fn with_parent_nulls(column: &ArrayRef, nulls: Option<&NullBuffer>) -> Result<ArrayRef> {
+    if nulls.is_none() {
+        return Ok(column.clone());
+    }
+
+    column
+        .to_data()
+        .into_builder()
+        .nulls(NullBuffer::union(column.nulls(), nulls))
+        .build()
+        .map(make_array)
+        .map_err(Into::into)
+}
+
+impl Schema {
+    /// Replaces the `value` column of `record_batch` by the columns of its fields, so that
+    /// the fields of a record are top-level columns next to `meta` and `key`. A field that
+    /// the schema declares as `type: string` with `format: date-time` becomes a timestamp
+    /// column. The error does not hold the offending value.
+    pub(crate) fn flatten(&self, record_batch: RecordBatch) -> Result<RecordBatch> {
+        let value_name = MessageKind::Value.as_ref();
+
+        let Ok(value_index) = record_batch.schema().index_of(value_name) else {
+            return Ok(record_batch);
+        };
+
+        let value = record_batch
+            .column(value_index)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .ok_or_else(|| Error::Message(format!("the {value_name} column is not an object")))?;
+
+        let mut fields = Vec::new();
+        let mut columns = Vec::new();
+
+        for (index, (field, column)) in record_batch
+            .schema()
+            .fields()
+            .iter()
+            .zip(record_batch.columns())
+            .enumerate()
+        {
+            if index != value_index {
+                fields.push(field.clone());
+                columns.push(column.clone());
+                continue;
+            }
+
+            for (field, column) in value.fields().iter().zip(value.columns()) {
+                if record_batch.schema().index_of(field.name()).is_ok() {
+                    return Err(Error::Message(format!(
+                        "the field {} of {value_name} is also the name of a column",
+                        field.name()
+                    )));
+                }
+
+                let column = with_parent_nulls(column, value.nulls())?;
+
+                let is_timestamp = field.data_type() == &DataType::Utf8
+                    && self
+                        .kind_schema(MessageKind::Value)
+                        .and_then(|schema| schema.get("properties"))
+                        .and_then(|properties| properties.get(field.name()))
+                        .is_some_and(|property| {
+                            property.get("type").and_then(Value::as_str) == Some("string")
+                                && property.get("format").and_then(Value::as_str)
+                                    == Some("date-time")
+                        });
+
+                if is_timestamp {
+                    let column = cast_with_options(
+                        &column,
+                        &timestamp_data_type(),
+                        &CastOptions {
+                            safe: false,
+                            ..Default::default()
+                        },
+                    )
+                    .map_err(|_| {
+                        Error::Message(format!(
+                            "a value of the date-time field {} is not an RFC 3339 timestamp",
+                            field.name()
+                        ))
+                    })?;
+
+                    fields.push(Arc::new(
+                        Field::new(field.name().to_owned(), timestamp_data_type(), NULLABLE)
+                            .with_metadata(field.metadata().clone()),
+                    ));
+                    columns.push(column);
+                } else {
+                    fields.push(field.clone());
+                    columns.push(column);
+                }
+            }
+        }
+
+        RecordBatch::try_new(Arc::new(ArrowSchema::new(Fields::from(fields))), columns)
+            .map_err(Into::into)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1453,7 +1565,7 @@ mod tests {
     }
 
     #[cfg(feature = "iceberg")]
-    fn value_column(record_batch: &RecordBatch, name: &str) -> arrow::array::ArrayRef {
+    fn value_column(record_batch: &RecordBatch, name: &str) -> ArrayRef {
         use arrow::array::AsArray;
 
         record_batch
@@ -1651,6 +1763,128 @@ mod tests {
 
         let data_files = iceberg_write(record_batch).await?;
         assert_eq!(3, data_files[0].record_count());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "iceberg")]
+    async fn flatten_makes_the_value_fields_top_level_columns() -> Result<()> {
+        use arrow::{
+            array::AsArray,
+            datatypes::{Float64Type, Int64Type, TimestampMicrosecondType},
+        };
+
+        let _guard = init_tracing()?;
+
+        let schema = schema_with_value(json!({
+            "type": "object",
+            "properties": {
+                "at": {"type": "string", "format": "date-time"},
+                "note": {"type": "string", "format": "email"},
+                "count": {"type": "integer"},
+                "price": {"type": "number"}
+            }
+        }))?;
+
+        let record_batch = values_as_arrow(
+            &schema,
+            &[
+                json!({"at": "2026-10-30T10:00:00.5+02:00", "note": "x", "count": 1, "price": 2.5}),
+                json!({"count": 2}),
+            ],
+        )
+        .await?;
+        let record_batch = schema.flatten(record_batch)?;
+
+        assert_eq!(
+            vec!["meta", "at", "count", "note", "price"],
+            record_batch
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| field.name().as_str())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            &timestamp_data_type(),
+            record_batch.schema().field_with_name("at")?.data_type()
+        );
+        assert_eq!(
+            &DataType::Utf8,
+            record_batch.schema().field_with_name("note")?.data_type()
+        );
+
+        // 2026-10-30T08:00:00.5Z, as microseconds since the epoch
+        assert_eq!(
+            vec![Some(1_793_347_200_500_000), None],
+            record_batch
+                .column_by_name("at")
+                .expect("at")
+                .as_primitive::<TimestampMicrosecondType>()
+                .iter()
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            vec![Some(1), Some(2)],
+            record_batch
+                .column_by_name("count")
+                .expect("count")
+                .as_primitive::<Int64Type>()
+                .iter()
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            vec![Some(2.5), None],
+            record_batch
+                .column_by_name("price")
+                .expect("price")
+                .as_primitive::<Float64Type>()
+                .iter()
+                .collect::<Vec<_>>()
+        );
+
+        let data_files = iceberg_write(record_batch).await?;
+        assert_eq!(2, data_files[0].record_count());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "iceberg")]
+    async fn flatten_rejects_a_field_named_like_another_column() -> Result<()> {
+        let _guard = init_tracing()?;
+
+        let schema = schema_with_value(json!({
+            "type": "object",
+            "properties": {"meta": {"type": "string"}}
+        }))?;
+
+        let record_batch = values_as_arrow(&schema, &[json!({"meta": "x"})]).await?;
+
+        assert!(matches!(
+            schema.flatten(record_batch),
+            Err(Error::Message(_))
+        ));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "iceberg")]
+    async fn flatten_rejects_a_date_time_that_is_not_a_timestamp_without_echoing_it() -> Result<()>
+    {
+        let _guard = init_tracing()?;
+
+        let schema = schema_with_value(json!({
+            "type": "object",
+            "properties": {"at": {"type": "string", "format": "date-time"}}
+        }))?;
+
+        let record_batch = values_as_arrow(&schema, &[json!({"at": "secret-not-a-time"})]).await?;
+
+        let err = schema.flatten(record_batch).expect_err("not a timestamp");
+        assert!(!err.to_string().contains("secret-not-a-time"), "{err}");
 
         Ok(())
     }

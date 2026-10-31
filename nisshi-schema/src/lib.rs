@@ -682,6 +682,29 @@ impl AsArrow for Registry {
     }
 }
 
+#[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
+impl Registry {
+    /// Represent a Batch in the Arrow columnar data format with the fields of each
+    /// record's value as top-level columns. Only topics with a JSON Schema support this.
+    pub(crate) async fn as_flat_arrow(
+        &self,
+        topic: &str,
+        partition: i32,
+        batch: &Batch,
+        lake_type: lake::LakeHouseType,
+    ) -> Result<RecordBatch> {
+        let Some(Schema::Json(schema)) = self.schema(topic).await? else {
+            return Err(Error::Message(format!(
+                "flat columns need a JSON Schema for topic {topic}"
+            )));
+        };
+
+        let record_batch = self.as_arrow(topic, partition, batch, lake_type).await?;
+
+        schema.flatten(record_batch)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
