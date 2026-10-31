@@ -51,7 +51,8 @@ use iceberg_catalog_rest::{
 use iceberg_storage_opendal::OpenDalResolvingStorageFactory;
 use nisshi_sans_io::{describe_configs_response::DescribeConfigsResult, record::inflated::Batch};
 use parquet::file::properties::WriterProperties;
-use tracing::{debug, error};
+use sha2::{Digest as _, Sha256};
+use tracing::{debug, error, warn};
 use url::Url;
 use uuid::Uuid;
 
@@ -429,6 +430,97 @@ impl Iceberg {
     }
 }
 
+/// Snapshot summary property that identifies the Kafka batch a snapshot appended: the
+/// partition, the offset of its first record and a digest of its contents. It is how a
+/// store that fails after the catalog applied the commit finds that the batch is
+/// already in the table.
+const BATCH_ID_PROPERTY: &str = "nisshi.batch-id";
+
+fn batch_id(partition: i32, offset: i64, batch: &Batch) -> String {
+    fn update_optional(digest: &mut Sha256, bytes: Option<&[u8]>) {
+        match bytes {
+            Some(bytes) => {
+                digest.update([1]);
+                digest.update((bytes.len() as u64).to_be_bytes());
+                digest.update(bytes);
+            }
+            None => digest.update([0]),
+        }
+    }
+
+    let mut digest = Sha256::new();
+    digest.update(batch.producer_id.to_be_bytes());
+    digest.update(batch.producer_epoch.to_be_bytes());
+    digest.update(batch.base_sequence.to_be_bytes());
+    digest.update(batch.base_timestamp.to_be_bytes());
+    digest.update((batch.records.len() as u64).to_be_bytes());
+
+    for record in &batch.records {
+        digest.update(record.timestamp_delta.to_be_bytes());
+        digest.update(record.offset_delta.to_be_bytes());
+        update_optional(&mut digest, record.key.as_deref());
+        update_optional(&mut digest, record.value.as_deref());
+    }
+
+    format!("{partition}:{offset}:{:x}", digest.finalize())
+}
+
+fn has_batch(table: &Table, batch_id: &str) -> bool {
+    table.metadata().snapshots().any(|snapshot| {
+        snapshot
+            .summary()
+            .additional_properties
+            .get(BATCH_ID_PROPERTY)
+            .is_some_and(|id| id == batch_id)
+    })
+}
+
+impl Iceberg {
+    /// Caches `table`, unless the cache already holds a later version of it. Stores to
+    /// different partitions of a topic commit to the same table concurrently, and their
+    /// results can arrive out of order.
+    fn remember_table(&self, table: Table) -> Result<()> {
+        let mut tables = self.tables.lock()?;
+        let name = table.identifier().name().to_owned();
+
+        if tables.get(&name).is_none_or(|cached| {
+            cached.metadata().last_sequence_number() <= table.metadata().last_sequence_number()
+        }) {
+            _ = tables.insert(name, table);
+        }
+
+        Ok(())
+    }
+
+    /// Settles a commit that failed with `commit_error`. The catalog may have applied the
+    /// commit before the failure was reported, for example when the response was lost, so
+    /// the failure is only an error when the table does not hold the batch.
+    async fn settle_failed_commit(
+        &self,
+        table: &Table,
+        batch_id: &str,
+        commit_error: iceberg::Error,
+    ) -> Result<()> {
+        // The cached table cannot be trusted after a commit of unknown outcome. The next
+        // store loads the table again.
+        _ = self.tables.lock()?.remove(table.identifier().name());
+
+        match self.catalog.load_table(table.identifier()).await {
+            Ok(current) if has_batch(&current, batch_id) => {
+                warn!(%commit_error, batch_id, "the catalog had applied a commit that failed");
+                self.remember_table(current)
+            }
+
+            Ok(_) => Err(commit_error.into()),
+
+            Err(load_error) => {
+                error!(%load_error, "unable to check the table after a failed commit");
+                Err(commit_error.into())
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl LakeHouse for Iceberg {
     async fn store(
@@ -468,6 +560,19 @@ impl LakeHouse for Iceberg {
             })
             .inspect_err(|err| debug!(?err))?;
 
+        // A produce that is stored again after its broker transaction failed finds its batch
+        // in the table: the catalog commit is not undone by that failure.
+        let batch_id = batch_id(partition, offset, inflated);
+        if has_batch(&table, &batch_id) {
+            debug!(batch_id, "batch already in the table");
+            return Ok(());
+        }
+
+        // Every attempt writes its own files, so an attempt never reuses or overwrites the
+        // file of a commit that the catalog may have applied.
+        let commit_uuid = Uuid::now_v7();
+        debug!(%commit_uuid);
+
         let parquet_writer_builder = ParquetWriterBuilder::new(
             WriterProperties::default(),
             table.metadata().current_schema().clone(),
@@ -479,7 +584,7 @@ impl LakeHouse for Iceberg {
             DefaultLocationGenerator::new(table.metadata())?,
             DefaultFileNameGenerator::new(
                 topic.to_owned(),
-                Some(format!("{partition:0>10}-{offset:0>20}")),
+                Some(format!("{partition:0>10}-{offset:0>20}-{commit_uuid}")),
                 DataFileFormat::Parquet,
             ),
         );
@@ -500,23 +605,28 @@ impl LakeHouse for Iceberg {
             .inspect(|data_files| debug!(data_files = data_files.len()))
             .inspect_err(|err| debug!(?err))?;
 
-        let commit_uuid = Uuid::now_v7();
-        debug!(%commit_uuid);
-
         let tx = Transaction::new(&table);
 
         let tx = tx
             .fast_append()
             .set_commit_uuid(commit_uuid)
+            .set_snapshot_properties(HashMap::from([(
+                BATCH_ID_PROPERTY.to_owned(),
+                batch_id.clone(),
+            )]))
             .add_data_files(data_files)
             .apply(tx)
             .inspect_err(|err| debug!(?err))?;
 
-        tx.commit(self.catalog.as_ref())
-            .await
-            .inspect_err(|err| debug!(?err))
-            .map_err(Into::into)
-            .and(Ok(()))
+        match tx.commit(self.catalog.as_ref()).await {
+            Ok(committed) => self.remember_table(committed),
+
+            Err(commit_error) => {
+                debug!(?commit_error);
+                self.settle_failed_commit(&table, &batch_id, commit_error)
+                    .await
+            }
+        }
     }
 
     async fn maintain(&self) -> Result<()> {
@@ -531,13 +641,24 @@ impl LakeHouse for Iceberg {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow::{
+        array::{AsArray as _, RecordBatch},
+        datatypes::Int64Type,
+    };
+    use bytes::Bytes;
     use dotenv::dotenv;
+    use futures::TryStreamExt as _;
     use iceberg::spec::{NestedField, PrimitiveType, Type};
     use iceberg::{
         ErrorKind, Namespace, TableCommit,
         memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalog},
     };
+    use nisshi_sans_io::record::Record;
+    use object_store::{
+        ObjectStoreExt as _, PutPayload, memory::InMemory, path::Path as ObjectPath,
+    };
     use rand::{distr::Alphanumeric, prelude::*, rng};
+    use serde_json::{Value, json};
     use std::{
         assert_matches,
         env::var,
@@ -813,6 +934,9 @@ mod tests {
         memory: MemoryCatalog,
         namespace_checks_to_miss: AtomicUsize,
         table_checks_to_miss: AtomicUsize,
+        updates_to_fail_before_commit: AtomicUsize,
+        updates_to_fail_after_commit: AtomicUsize,
+        failures_are_retryable: bool,
     }
 
     impl CatalogWithMissedChecks {
@@ -831,7 +955,28 @@ mod tests {
                 memory,
                 namespace_checks_to_miss: AtomicUsize::new(namespace_checks_to_miss),
                 table_checks_to_miss: AtomicUsize::new(table_checks_to_miss),
+                updates_to_fail_before_commit: AtomicUsize::new(0),
+                updates_to_fail_after_commit: AtomicUsize::new(0),
+                failures_are_retryable: false,
             })
+        }
+
+        /// Fails the next table updates as a lost connection does: with `after_commit` the
+        /// catalog has applied the update when the failure is reported, otherwise it has not.
+        fn with_failing_updates(
+            mut self,
+            count: usize,
+            after_commit: bool,
+            retryable: bool,
+        ) -> Self {
+            let counter = if after_commit {
+                &self.updates_to_fail_after_commit
+            } else {
+                &self.updates_to_fail_before_commit
+            };
+            counter.store(count, Ordering::SeqCst);
+            self.failures_are_retryable = retryable;
+            self
         }
     }
 
@@ -933,7 +1078,22 @@ mod tests {
         }
 
         async fn update_table(&self, commit: TableCommit) -> iceberg::Result<Table> {
-            self.memory.update_table(commit).await
+            let connection_lost = || {
+                iceberg::Error::new(ErrorKind::Unexpected, "connection lost")
+                    .with_retryable(self.failures_are_retryable)
+            };
+
+            if check_misses(&self.updates_to_fail_before_commit) {
+                return Err(connection_lost());
+            }
+
+            let table = self.memory.update_table(commit).await?;
+
+            if check_misses(&self.updates_to_fail_after_commit) {
+                return Err(connection_lost());
+            }
+
+            Ok(table)
         }
     }
 
@@ -1032,6 +1192,238 @@ mod tests {
             lake.load_or_create_table(&table_name, race_schema()?).await,
             Err(Error::Iceberg(err)) if err.kind() == ErrorKind::TableAlreadyExists
         );
+
+        Ok(())
+    }
+
+    const STORE_TOPIC: &str = "orders";
+
+    async fn store_lake(
+        catalog: Arc<dyn Catalog>,
+        namespace: &str,
+        value_schema: Value,
+    ) -> Result<Iceberg> {
+        let object_store = InMemory::new();
+        _ = object_store
+            .put(
+                &ObjectPath::from(format!("{STORE_TOPIC}.json")),
+                serde_json::to_vec(&json!({
+                    "type": "object",
+                    "properties": {"value": value_schema}
+                }))
+                .map(Bytes::from)
+                .map(PutPayload::from)?,
+            )
+            .await?;
+
+        Ok(Iceberg {
+            catalog,
+            namespace: namespace.to_owned(),
+            tables: Arc::default(),
+            schema_registry: Registry::new(object_store),
+        })
+    }
+
+    fn quantity_schema() -> Value {
+        json!({"type": "object", "properties": {"quantity": {"type": "integer"}}})
+    }
+
+    async fn nested_lake(catalog: CatalogWithMissedChecks) -> Result<Iceberg> {
+        store_lake(
+            Arc::new(catalog),
+            &alphanumeric_string(5),
+            quantity_schema(),
+        )
+        .await
+    }
+
+    fn kafka_batch(values: &[Value]) -> Result<Batch> {
+        let mut batch = Batch::builder().base_timestamp(1_234_567_890 * 1_000);
+
+        for value in values {
+            batch = batch.record(
+                Record::builder()
+                    .value(serde_json::to_vec(value).map(Bytes::from).map(Into::into)?),
+            );
+        }
+
+        batch.build().map_err(Into::into)
+    }
+
+    fn quantities(quantities: &[i64]) -> Result<Batch> {
+        kafka_batch(
+            &quantities
+                .iter()
+                .map(|quantity| json!({"quantity": quantity}))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    async fn store_batch(lake: &Iceberg, offset: i64, batch: &Batch) -> Result<()> {
+        lake.store(
+            STORE_TOPIC,
+            0,
+            offset,
+            batch,
+            DescribeConfigsResult::default(),
+        )
+        .await
+    }
+
+    async fn stored_table(lake: &Iceberg) -> Result<Table> {
+        lake.catalog
+            .load_table(&TableIdent::new(
+                NamespaceIdent::new(lake.namespace.clone()),
+                STORE_TOPIC.into(),
+            ))
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn stored_rows(lake: &Iceberg) -> Result<Vec<RecordBatch>> {
+        stored_table(lake)
+            .await?
+            .scan()
+            .build()?
+            .to_arrow()
+            .await?
+            .try_collect()
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn stored_quantities(lake: &Iceberg) -> Result<Vec<i64>> {
+        let mut quantities = stored_rows(lake)
+            .await?
+            .iter()
+            .flat_map(|batch| {
+                let column = batch
+                    .column_by_name("quantity")
+                    .cloned()
+                    .or_else(|| {
+                        batch
+                            .column_by_name("value")
+                            .and_then(|value| value.as_struct_opt())
+                            .and_then(|value| value.column_by_name("quantity").cloned())
+                    })
+                    .expect("quantity column");
+                column.as_primitive::<Int64Type>().values().to_vec()
+            })
+            .collect::<Vec<_>>();
+        quantities.sort_unstable();
+        Ok(quantities)
+    }
+
+    async fn data_file_paths(lake: &Iceberg) -> Result<Vec<String>> {
+        let mut paths = stored_table(lake)
+            .await?
+            .scan()
+            .build()?
+            .plan_files()
+            .await?
+            .map_ok(|task| task.data_file_path)
+            .try_collect::<Vec<_>>()
+            .await?;
+        paths.sort_unstable();
+        Ok(paths)
+    }
+
+    async fn snapshot_count(lake: &Iceberg) -> Result<usize> {
+        Ok(stored_table(lake).await?.metadata().snapshots().len())
+    }
+
+    #[tokio::test]
+    async fn commit_applied_by_the_catalog_before_a_lost_response_is_stored_once() -> Result<()> {
+        let lake = nested_lake(
+            CatalogWithMissedChecks::new(0, 0)
+                .await?
+                .with_failing_updates(1, true, false),
+        )
+        .await?;
+
+        store_batch(&lake, 7, &quantities(&[1, 2])?).await?;
+
+        assert_eq!(vec![1, 2], stored_quantities(&lake).await?);
+        assert_eq!(1, snapshot_count(&lake).await?);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn commit_retried_after_the_catalog_applied_it_is_stored_once() -> Result<()> {
+        // The commit is retried after the failure and finds the files it adds in the table.
+        let lake = nested_lake(
+            CatalogWithMissedChecks::new(0, 0)
+                .await?
+                .with_failing_updates(1, true, true),
+        )
+        .await?;
+
+        store_batch(&lake, 7, &quantities(&[1, 2])?).await?;
+
+        assert_eq!(vec![1, 2], stored_quantities(&lake).await?);
+        assert_eq!(1, snapshot_count(&lake).await?);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn batch_stored_again_after_the_broker_transaction_failed_is_not_written_twice()
+    -> Result<()> {
+        let lake = nested_lake(CatalogWithMissedChecks::new(0, 0).await?).await?;
+        let batch = quantities(&[1, 2])?;
+
+        store_batch(&lake, 7, &batch).await?;
+        store_batch(&lake, 7, &batch).await?;
+
+        // A broker that restarted between the attempts has no cached table.
+        let restarted = Iceberg {
+            tables: Arc::default(),
+            ..lake.clone()
+        };
+        store_batch(&restarted, 7, &batch).await?;
+
+        assert_eq!(vec![1, 2], stored_quantities(&lake).await?);
+        assert_eq!(1, snapshot_count(&lake).await?);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn another_batch_at_a_reused_offset_is_written_to_its_own_file() -> Result<()> {
+        let lake = nested_lake(CatalogWithMissedChecks::new(0, 0).await?).await?;
+
+        store_batch(&lake, 0, &quantities(&[1, 2])?).await?;
+        store_batch(&lake, 0, &quantities(&[3, 4])?).await?;
+
+        assert_eq!(vec![1, 2, 3, 4], stored_quantities(&lake).await?);
+        let paths = data_file_paths(&lake).await?;
+        assert_eq!(2, paths.len(), "{paths:?}");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn commit_the_catalog_did_not_apply_is_an_error_and_a_retry_stores_the_batch()
+    -> Result<()> {
+        let lake = nested_lake(
+            CatalogWithMissedChecks::new(0, 0)
+                .await?
+                .with_failing_updates(1, false, false),
+        )
+        .await?;
+        let batch = quantities(&[1, 2])?;
+
+        assert_matches!(store_batch(&lake, 7, &batch).await, Err(Error::Iceberg(_)));
+        assert_eq!(
+            Vec::<i64>::new(),
+            stored_quantities(&lake).await.unwrap_or_default()
+        );
+
+        store_batch(&lake, 7, &batch).await?;
+
+        assert_eq!(vec![1, 2], stored_quantities(&lake).await?);
+        assert_eq!(1, snapshot_count(&lake).await?);
 
         Ok(())
     }
