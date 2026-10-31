@@ -14,6 +14,7 @@
 
 use crate::{
     database_file,
+    recent_batches::{self, RecentBatches},
     schema::{RecordedSchema, should_create_schema},
     sql::{
         Cache, consumer_group_select, consumer_offset_select, consumer_offset_select_by_group,
@@ -224,6 +225,25 @@ fn is_unique_constraint(error: &libsql::Error) -> bool {
     )
 }
 
+/// What the sequence check of an idempotent batch decides.
+enum IdempotentCheck {
+    /// The batch starts at the producer's next sequence: store it.
+    Append,
+
+    /// The batch repeats a batch that the broker remembers: answer its base offset and store
+    /// nothing.
+    Duplicate { base_offset: i64 },
+}
+
+/// What a produce stored.
+struct Produced {
+    /// The base offset of the batch.
+    offset: i64,
+
+    /// The idempotent batch that the produce stored, to remember once it is committed.
+    stored: Option<(recent_batches::Producer, recent_batches::Batch)>,
+}
+
 /// LibSQL/SQLite storage engine
 ///
 #[derive(Clone, Debug)]
@@ -241,6 +261,8 @@ pub(crate) struct Delegate {
 
     maintenance: Arc<Semaphore>,
     compaction: CompactionMode,
+
+    recent_batches: Arc<RecentBatches>,
 }
 
 #[derive(Clone, Debug)]
@@ -654,7 +676,7 @@ impl Delegate {
         topition: &Topition,
         deflated: &deflated::Batch,
         connection: &PoolConnection,
-    ) -> Result<()> {
+    ) -> Result<IdempotentCheck> {
         let mut rows = connection
             .query(
                 producer_epochs_select::QUERY,
@@ -736,7 +758,23 @@ impl Delegate {
                 sequence,
             );
 
-            let increment = idempotent_sequence_check(sequence, deflated)?;
+            let increment = match idempotent_sequence_check(sequence, deflated) {
+                // The batch has a sequence that the producer already used. A client that sent
+                // a batch, timed out and sent it again gets the answer of the first send.
+                Err(Error::Api(ErrorCode::DuplicateSequenceNumber)) => {
+                    return self
+                        .recent_batches
+                        .base_offset(
+                            &recent_batches::Producer::from_batch(topition, deflated),
+                            deflated.base_sequence,
+                            deflated.last_offset_delta + 1,
+                        )
+                        .map(|base_offset| IdempotentCheck::Duplicate { base_offset })
+                        .ok_or(Error::Api(ErrorCode::DuplicateSequenceNumber));
+                }
+
+                otherwise => otherwise?,
+            };
 
             debug!(increment);
 
@@ -757,7 +795,7 @@ impl Delegate {
                     .await?
             );
 
-            Ok(())
+            Ok(IdempotentCheck::Append)
         } else {
             Err(Error::Api(ErrorCode::UnknownProducerId))
         }
@@ -856,16 +894,37 @@ impl Delegate {
         deflated: deflated::Batch,
         inflated: inflated::Batch,
         connection: &PoolConnection,
-    ) -> Result<i64> {
+    ) -> Result<Produced> {
         let start = SystemTime::now();
 
         let topic = topition.topic();
         let partition = topition.partition();
 
+        let mut idempotent = None;
+
         if deflated.is_idempotent() {
-            self.idempotent_message_check(transaction_id, topition, &deflated, connection)
+            match self
+                .idempotent_message_check(transaction_id, topition, &deflated, connection)
                 .await
-                .inspect_err(|err| error!(?err))?;
+                .inspect_err(|err| error!(?err))?
+            {
+                IdempotentCheck::Append => {
+                    idempotent = Some((
+                        recent_batches::Producer::from_batch(topition, &deflated),
+                        deflated.base_sequence,
+                        deflated.last_offset_delta + 1,
+                    ));
+                }
+
+                IdempotentCheck::Duplicate { base_offset } => {
+                    debug!(base_offset, "the batch repeats a stored batch");
+
+                    return Ok(Produced {
+                        offset: base_offset,
+                        stored: None,
+                    });
+                }
+            }
         }
 
         if let Some(transaction_id) = transaction_id
@@ -1091,7 +1150,22 @@ impl Delegate {
 
         debug!(after_all_done = elapsed_millis(start));
 
-        Ok(high.unwrap_or_default()).inspect(|_| {
+        let offset = high.unwrap_or_default();
+
+        Ok(Produced {
+            offset,
+            stored: idempotent.map(|(producer, base_sequence, record_count)| {
+                (
+                    producer,
+                    recent_batches::Batch {
+                        base_sequence,
+                        record_count,
+                        base_offset: offset,
+                    },
+                )
+            }),
+        })
+        .inspect(|_| {
             PRODUCE_IN_TX_DURATION.record(
                 elapsed_millis(start),
                 &[KeyValue::new("cluster_id", self.cluster.clone())],
@@ -1164,7 +1238,8 @@ impl Delegate {
 
             let offset = self
                 .produce_in_tx(Some(transaction_id), &topition, batch, inflated, connection)
-                .await?;
+                .await?
+                .offset;
 
             debug!(offset, ?topition);
 
@@ -2616,6 +2691,7 @@ impl Builder<String, i32, Url, Url> {
                         vacuum_into,
                         maintenance: Arc::new(Semaphore::new(1)),
                         compaction,
+                        recent_batches: Arc::default(),
                     };
 
                     server.spawn(async move {
@@ -2670,6 +2746,7 @@ impl Builder<String, i32, Url, Url> {
                 vacuum_into,
                 maintenance: Arc::new(Semaphore::new(1)),
                 compaction,
+                recent_batches: Arc::default(),
             }) as Box<dyn Storage>)),
 
             CommunicationMode::Semaphore => Ok(Arc::new(Box::new(SemaphoreProxy::new(Delegate {
@@ -2686,6 +2763,7 @@ impl Builder<String, i32, Url, Url> {
                 vacuum_into,
                 maintenance: Arc::new(Semaphore::new(1)),
                 compaction,
+                recent_batches: Arc::default(),
             })) as Box<dyn Storage>)),
         }
     }
@@ -3106,7 +3184,7 @@ impl Storage for Delegate {
             debug!(after_produce_transaction = elapsed_millis(start));
         })?;
 
-        let high = self
+        let produced = self
             .produce_in_tx(transaction_id, topition, deflated, inflated, &pc)
             .await
             .inspect(|_| {
@@ -3123,10 +3201,22 @@ impl Storage for Delegate {
                 err => error!(?err),
             })?;
 
+        // The batch is remembered before the commit, which releases the database write lock.
+        // A resend that was waiting for that lock then finds the batch.
+        if let Some((producer, batch)) = &produced.stored {
+            self.recent_batches.remember(producer, *batch);
+        }
+
         pc.commit(tx)
             .await
-            .and(Ok(high))
-            .inspect_err(|err| error!(?err))
+            .and(Ok(produced.offset))
+            .inspect_err(|err| {
+                error!(?err);
+
+                if let Some((producer, batch)) = &produced.stored {
+                    self.recent_batches.forget(producer, *batch);
+                }
+            })
             .inspect(|_| {
                 debug!(after_produce_commit = elapsed_millis(start));
 
