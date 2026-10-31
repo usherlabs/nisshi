@@ -24,7 +24,9 @@ use crate::{
     AsArrow as _, Error, Registry, Result,
     lake::{LakeHouse, LakeHouseType},
 };
+use arrow::{compute::cast, record_batch::RecordBatch};
 use async_trait::async_trait;
+use iceberg::arrow::{arrow_schema_to_schema_auto_assign_ids, schema_to_arrow_schema};
 use iceberg::memory::MemoryCatalogBuilder;
 use iceberg::{
     Catalog, CatalogBuilder, NamespaceIdent, TableCreation, TableIdent,
@@ -130,6 +132,7 @@ pub struct Builder<C = PhantomData<Url>, L = PhantomData<Url>, R = PhantomData<R
     namespace: Option<String>,
     warehouse: Option<String>,
     catalog_token: CatalogTokenSource,
+    flat_columns: bool,
 }
 
 impl<C, L, R> Builder<C, L, R> {
@@ -141,6 +144,7 @@ impl<C, L, R> Builder<C, L, R> {
             namespace: self.namespace,
             warehouse: self.warehouse,
             catalog_token: self.catalog_token,
+            flat_columns: self.flat_columns,
         }
     }
 
@@ -152,6 +156,7 @@ impl<C, L, R> Builder<C, L, R> {
             namespace: self.namespace,
             warehouse: self.warehouse,
             catalog_token: self.catalog_token,
+            flat_columns: self.flat_columns,
         }
     }
 
@@ -163,6 +168,7 @@ impl<C, L, R> Builder<C, L, R> {
             namespace: self.namespace,
             warehouse: self.warehouse,
             catalog_token: self.catalog_token,
+            flat_columns: self.flat_columns,
         }
     }
 
@@ -172,6 +178,15 @@ impl<C, L, R> Builder<C, L, R> {
 
     pub fn warehouse(self, warehouse: Option<String>) -> Self {
         Self { warehouse, ..self }
+    }
+
+    /// Write the fields of each record's value as top-level columns, instead of
+    /// the nested `value` column. Only schemas that are JSON Schemas are supported.
+    pub fn flat_columns(self, flat_columns: bool) -> Self {
+        Self {
+            flat_columns,
+            ..self
+        }
     }
 
     pub fn catalog_token(self, catalog_token: Option<String>) -> Self {
@@ -199,6 +214,7 @@ pub struct Iceberg {
     namespace: String,
     tables: Arc<Mutex<HashMap<String, Table>>>,
     schema_registry: Registry,
+    flat_columns: bool,
 }
 
 impl Iceberg {
@@ -214,6 +230,7 @@ impl Iceberg {
             namespace: value.namespace.unwrap_or(String::from("nisshi")),
             tables: Arc::new(Mutex::new(HashMap::new())),
             schema_registry: value.schema_registry,
+            flat_columns: value.flat_columns,
         })
     }
 }
@@ -430,6 +447,26 @@ impl Iceberg {
     }
 }
 
+/// Numbers the fields of `record_batch` as a catalog numbers the fields of the table it
+/// creates from them. The writer finds each column of the table by its field id.
+fn with_catalog_field_ids(record_batch: RecordBatch) -> Result<RecordBatch> {
+    let schema = Arc::new(
+        arrow_schema_to_schema_auto_assign_ids(record_batch.schema().as_ref())
+            .and_then(|schema| schema_to_arrow_schema(&schema))?,
+    );
+
+    // The data type of a nested column carries the ids of its fields, so the columns are
+    // cast to the numbered types. This changes only the ids.
+    let columns = record_batch
+        .columns()
+        .iter()
+        .zip(schema.fields())
+        .map(|(column, field)| cast(column, field.data_type()))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    RecordBatch::try_new(schema, columns).map_err(Into::into)
+}
+
 /// Snapshot summary property that identifies the Kafka batch a snapshot appended: the
 /// partition, the offset of its first record and a digest of its contents. It is how a
 /// store that fails after the catalog applied the commit finds that the batch is
@@ -533,10 +570,16 @@ impl LakeHouse for Iceberg {
     ) -> Result<()> {
         let _ = config;
 
-        let record_batch = self
-            .schema_registry
-            .as_arrow(topic, partition, inflated, LakeHouseType::Iceberg)
-            .await?;
+        let record_batch = if self.flat_columns {
+            self.schema_registry
+                .as_flat_arrow(topic, partition, inflated, LakeHouseType::Iceberg)
+                .await
+                .and_then(with_catalog_field_ids)?
+        } else {
+            self.schema_registry
+                .as_arrow(topic, partition, inflated, LakeHouseType::Iceberg)
+                .await?
+        };
 
         debug!(num_rows = record_batch.num_rows());
 
@@ -642,8 +685,9 @@ impl LakeHouse for Iceberg {
 mod tests {
     use super::*;
     use arrow::{
-        array::{AsArray as _, RecordBatch},
-        datatypes::Int64Type,
+        array::AsArray as _,
+        compute::concat_batches,
+        datatypes::{Float64Type, Int64Type, TimestampMicrosecondType},
     };
     use bytes::Bytes;
     use dotenv::dotenv;
@@ -1103,6 +1147,7 @@ mod tests {
             namespace: namespace.to_owned(),
             tables: Arc::default(),
             schema_registry: Registry::from_str("memory://")?,
+            flat_columns: false,
         })
     }
 
@@ -1202,6 +1247,7 @@ mod tests {
         catalog: Arc<dyn Catalog>,
         namespace: &str,
         value_schema: Value,
+        flat_columns: bool,
     ) -> Result<Iceberg> {
         let object_store = InMemory::new();
         _ = object_store
@@ -1221,6 +1267,7 @@ mod tests {
             namespace: namespace.to_owned(),
             tables: Arc::default(),
             schema_registry: Registry::new(object_store),
+            flat_columns,
         })
     }
 
@@ -1233,6 +1280,7 @@ mod tests {
             Arc::new(catalog),
             &alphanumeric_string(5),
             quantity_schema(),
+            false,
         )
         .await
     }
@@ -1424,6 +1472,103 @@ mod tests {
 
         assert_eq!(vec![1, 2], stored_quantities(&lake).await?);
         assert_eq!(1, snapshot_count(&lake).await?);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn flat_columns_are_typed_as_declared() -> Result<()> {
+        let lake = store_lake(
+            Arc::new(CatalogWithMissedChecks::new(0, 0).await?),
+            &alphanumeric_string(5),
+            json!({
+                "type": "object",
+                "properties": {
+                    "sent": {"type": "string", "format": "date-time"},
+                    "quantity": {"type": "integer"},
+                    "price": {"type": "number"},
+                    "live": {"type": "boolean"},
+                    "venue": {"type": "string"}
+                }
+            }),
+            true,
+        )
+        .await?;
+
+        store_batch(
+            &lake,
+            0,
+            &kafka_batch(&[
+                json!({"sent": "2026-10-30T10:00:00.123456Z", "quantity": 100, "price": 100.5, "live": true, "venue": "a"}),
+                json!({"sent": "2026-10-30T10:00:01Z", "quantity": 7, "price": 100}),
+            ])?,
+        )
+        .await?;
+
+        let table = stored_table(&lake).await?;
+        let types = table
+            .metadata()
+            .current_schema()
+            .as_struct()
+            .fields()
+            .iter()
+            .map(|field| (field.name.clone(), field.field_type.to_string()))
+            .collect::<HashMap<_, _>>();
+        assert_eq!(
+            HashMap::from([
+                ("meta".to_owned(), types["meta"].clone()),
+                ("sent".to_owned(), "timestamptz".to_owned()),
+                ("quantity".to_owned(), "long".to_owned()),
+                ("price".to_owned(), "double".to_owned()),
+                ("live".to_owned(), "boolean".to_owned()),
+                ("venue".to_owned(), "string".to_owned()),
+            ]),
+            types
+        );
+
+        let rows = stored_rows(&lake).await?;
+        let rows = concat_batches(&rows[0].schema(), &rows)?;
+        assert_eq!(2, rows.num_rows());
+        assert_eq!(
+            vec![100, 7],
+            rows.column_by_name("quantity")
+                .expect("quantity")
+                .as_primitive::<Int64Type>()
+                .values()
+                .to_vec()
+        );
+        assert_eq!(
+            vec![100.5, 100.0],
+            rows.column_by_name("price")
+                .expect("price")
+                .as_primitive::<Float64Type>()
+                .values()
+                .to_vec()
+        );
+        assert_eq!(
+            vec![Some(true), None],
+            rows.column_by_name("live")
+                .expect("live")
+                .as_boolean()
+                .iter()
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            vec![Some("a"), None],
+            rows.column_by_name("venue")
+                .expect("venue")
+                .as_string::<i32>()
+                .iter()
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            vec![1793354400123456, 1793354401000000],
+            rows.column_by_name("sent")
+                .expect("sent")
+                .as_primitive::<TimestampMicrosecondType>()
+                .values()
+                .to_vec()
+        );
 
         Ok(())
     }
