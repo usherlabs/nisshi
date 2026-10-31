@@ -37,6 +37,7 @@ pub(crate) struct RecordedSchema {
 /// Returns [`Error::IncompatibleSchema`] when a broker of `schema_version` can't use the recorded
 /// schema. Returns [`Error::OutdatedSchema`] when the recorded schema is older than
 /// `schema_version`, because a broker can't upgrade a schema.
+#[cfg(any(feature = "postgres", test))]
 pub(crate) fn should_create_schema(
     recorded: Option<RecordedSchema>,
     schema_version: i32,
@@ -70,6 +71,50 @@ pub(crate) fn should_create_schema(
     }
 
     Ok(false)
+}
+
+/// What a SQL engine that upgrades its own schema does with the schema that its database
+/// records.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SchemaAction {
+    /// The database records no version: create the schema.
+    Create,
+    /// The database records the engine's version: leave it as it is.
+    Keep,
+    /// The database records an older version, which the engine can upgrade: migrate it from
+    /// `from` in one transaction.
+    Migrate { from: i32 },
+}
+
+/// Decides what to do with a database that records `recorded`, for an engine of `schema_version`
+/// that can upgrade every version from 1.
+///
+/// Returns [`Error::NewerSchema`] for a version above `schema_version`, and
+/// [`Error::UnknownSchema`] for a version below 1. The engine does not open such a database,
+/// whatever its `oldest_compatible_version` says: it can't know what the schema holds, and a
+/// broker that writes to it might break what a newer broker relies on.
+pub(crate) fn schema_action(
+    recorded: Option<RecordedSchema>,
+    schema_version: i32,
+) -> Result<SchemaAction> {
+    let Some(recorded) = recorded else {
+        return Ok(SchemaAction::Create);
+    };
+
+    match recorded.version {
+        version if version < 1 => Err(Error::UnknownSchema {
+            recorded_version: version,
+        }),
+
+        version if version > schema_version => Err(Error::NewerSchema {
+            recorded_version: version,
+            schema_version,
+        }),
+
+        version if version < schema_version => Ok(SchemaAction::Migrate { from: version }),
+
+        _ => Ok(SchemaAction::Keep),
+    }
 }
 
 /// Returns the SHA-256 digest of `statements`, in hex.
@@ -134,6 +179,51 @@ mod tests {
                 schema_version: SCHEMA_VERSION,
             })
         );
+    }
+
+    #[test]
+    fn engine_that_upgrades_creates_the_schema_in_a_database_that_records_no_version() {
+        assert_matches!(
+            schema_action(None, SCHEMA_VERSION),
+            Ok(SchemaAction::Create)
+        );
+    }
+
+    #[test]
+    fn engine_that_upgrades_keeps_the_schema_of_its_version() {
+        assert_matches!(
+            schema_action(recorded(2, 1), SCHEMA_VERSION),
+            Ok(SchemaAction::Keep)
+        );
+    }
+
+    #[test]
+    fn engine_that_upgrades_migrates_an_older_schema() {
+        assert_matches!(
+            schema_action(recorded(1, 1), SCHEMA_VERSION),
+            Ok(SchemaAction::Migrate { from: 1 })
+        );
+    }
+
+    #[test]
+    fn engine_that_upgrades_refuses_a_newer_schema_even_if_it_could_use_it() {
+        assert_matches!(
+            schema_action(recorded(3, 1), SCHEMA_VERSION),
+            Err(Error::NewerSchema {
+                recorded_version: 3,
+                schema_version: SCHEMA_VERSION,
+            })
+        );
+    }
+
+    #[test]
+    fn engine_that_upgrades_refuses_a_version_below_one() {
+        for version in [0, -1] {
+            assert_matches!(
+                schema_action(recorded(version, 1), SCHEMA_VERSION),
+                Err(Error::UnknownSchema { recorded_version }) if recorded_version == version
+            );
+        }
     }
 
     #[test]

@@ -407,6 +407,20 @@ fn report_error(err: &nisshi_cli::Error) {
                             release with schema version {oldest_compatible_version} or later can \
                             use. This release has schema version {schema_version}: upgrade Nisshi."
                     ),
+                    nisshi_storage::Error::NewerSchema {
+                        recorded_version,
+                        schema_version,
+                    } => report_failure!(
+                        "storage {storage} records schema version {recorded_version}, which is \
+                            newer than this release's schema version {schema_version}. This \
+                            release does not open it: run the release that set up this \
+                            database, or a newer one."
+                    ),
+                    nisshi_storage::Error::UnknownSchema { recorded_version } => report_failure!(
+                        "storage {storage} records schema version {recorded_version}, which no \
+                            release has used. This release does not change the file: check that \
+                            it is a Nisshi database."
+                    ),
                     nisshi_storage::Error::OutdatedSchema {
                         recorded_version,
                         schema_version,

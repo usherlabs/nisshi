@@ -18,12 +18,13 @@
 
 use crate::{
     database_file,
-    schema::{RecordedSchema, should_create_schema},
+    schema::{RecordedSchema, SchemaAction, schema_action},
     sql::{
         self, Cache, ColumnErrorCount, Query, QueryRow, QueryRowCursor, ROWS_PER_FETCH,
         consumer_group_select, default_hash, driver::KafkaTimestamp, driver::sqlite::StoredTime,
         header_fetch, idempotent_epoch_check, idempotent_sequence_check, list_offset,
-        producer_epoch_current_for_producer, producer_epoch_for_current_txn, producer_epoch_insert,
+        producer_batch_select, producer_epoch_current_for_producer, producer_epoch_for_current_txn,
+        producer_epoch_insert,
         producer_epochs_select, producer_insert, producer_select_for_update, record_fetch,
         remove_comments, result_columns::ResultColumns, topic_by_cluster,
         topic_configuration_select, topic_configuration_select_name, topic_configuration_upsert,
@@ -241,6 +242,16 @@ fn is_unique_constraint(error: &libsql::Error) -> bool {
         error,
         libsql::Error::SqliteFailure(SQLITE_CONSTRAINT_UNIQUE, _)
     )
+}
+
+/// What the sequence check of an idempotent batch decides.
+enum IdempotentCheck {
+    /// The batch starts at the producer's next sequence: store it.
+    Append,
+
+    /// The batch repeats a batch that the broker stored: answer its base offset and store
+    /// nothing.
+    Duplicate { base_offset: i64 },
 }
 
 /// LibSQL/SQLite storage engine
@@ -868,7 +879,7 @@ impl Delegate {
         topition: &Topition,
         deflated: &deflated::Batch,
         connection: &PoolConnection,
-    ) -> Result<()> {
+    ) -> Result<IdempotentCheck> {
         let epochs = connection
             .query_first(
                 producer_epochs_select::QUERY,
@@ -930,7 +941,33 @@ impl Delegate {
                 sequence,
             );
 
-            let increment = idempotent_sequence_check(sequence, deflated)?;
+            let increment = match idempotent_sequence_check(sequence, deflated) {
+                // The batch has a sequence that the producer already used. A client that sent
+                // a batch, timed out or lost the answer, and sent it again gets the answer of
+                // the first send.
+                Err(Error::Api(ErrorCode::DuplicateSequenceNumber)) => {
+                    return connection
+                        .query_first(
+                            producer_batch_select::QUERY,
+                            (
+                                self.cluster.as_str(),
+                                topition.topic(),
+                                topition.partition(),
+                                deflated.producer_id,
+                                deflated.producer_epoch,
+                                deflated.base_sequence,
+                                deflated.last_offset_delta + 1,
+                            ),
+                        )
+                        .await?
+                        .map(|producer_batch_select::Row { base_offset }| {
+                            IdempotentCheck::Duplicate { base_offset }
+                        })
+                        .ok_or(Error::Api(ErrorCode::DuplicateSequenceNumber));
+                }
+
+                otherwise => otherwise?,
+            };
 
             debug!(increment);
 
@@ -951,7 +988,7 @@ impl Delegate {
                     .await?
             );
 
-            Ok(())
+            Ok(IdempotentCheck::Append)
         } else {
             Err(Error::Api(ErrorCode::UnknownProducerId))
         }
@@ -1025,10 +1062,29 @@ impl Delegate {
         let topic = topition.topic();
         let partition = topition.partition();
 
+        let mut idempotent = false;
+
         if deflated.is_idempotent() {
-            self.idempotent_message_check(transaction_id, topition, &deflated, connection)
+            match self
+                .idempotent_message_check(transaction_id, topition, &deflated, connection)
                 .await
-                .inspect_err(|err| error!(?err))?;
+                .inspect_err(|err| error!(?err))?
+            {
+                IdempotentCheck::Append => idempotent = true,
+
+                IdempotentCheck::Duplicate { base_offset } => {
+                    warn!(
+                        ?topition,
+                        deflated.producer_id,
+                        deflated.producer_epoch,
+                        deflated.base_sequence,
+                        base_offset,
+                        "answered a batch that the broker stored before with its stored offset"
+                    );
+
+                    return Ok(base_offset);
+                }
+            }
         }
 
         if let Some(transaction_id) = transaction_id
@@ -1054,6 +1110,39 @@ impl Delegate {
         let watermark_select_for_write::Row { low, high, .. } = watermarks;
 
         debug!(?low, ?high);
+
+        if idempotent {
+            _ = connection
+                .execute(
+                    sql::PRODUCER_BATCH_INSERT,
+                    (
+                        self.cluster.as_str(),
+                        topic,
+                        partition,
+                        deflated.producer_id,
+                        deflated.producer_epoch,
+                        deflated.base_sequence,
+                        deflated.last_offset_delta + 1,
+                        high.unwrap_or_default(),
+                    ),
+                )
+                .await
+                .inspect_err(|err| error!(?err))?;
+
+            _ = connection
+                .execute(
+                    sql::PRODUCER_BATCH_PRUNE,
+                    (
+                        self.cluster.as_str(),
+                        topic,
+                        partition,
+                        deflated.producer_id,
+                        deflated.producer_epoch,
+                    ),
+                )
+                .await
+                .inspect_err(|err| error!(?err))?;
+        }
 
         // The producer's batch attributes, validated and normalised. Inflating
         // clears the compression codec (the records are now plaintext), so the
@@ -1831,15 +1920,22 @@ impl<C, N, L, D> Builder<C, N, L, D> {
 
 /// The version of the schema that [`DDL`] creates. A database records the version of its schema
 /// in its `nisshi_schema_version` table.
-const SCHEMA_VERSION: i32 = 1;
+///
+/// - Version 1 is the schema of the releases before the `producer_batch` table.
+/// - Version 2 adds the `producer_batch` table, which remembers the last batches of each
+///   idempotent producer. [`migrate_schema`] upgrades a version 1 database.
+const SCHEMA_VERSION: i32 = 2;
 
-// The build fails here when someone changes `SCHEMA_VERSION`. In a file with tables but no
-// recorded version, `ensure_schema` creates only the missing tables, and then records
-// `SCHEMA_VERSION`. A new version needs an upgrade step there, because such a file has the
-// tables of version 1.
-const _: () = assert!(SCHEMA_VERSION == 1);
+// The build fails here when someone changes `SCHEMA_VERSION`. A new version needs a step in
+// `migrate_schema`, and a new digest in `schema_matches_its_version`. In a file with tables but
+// no recorded version, `ensure_schema` creates only the missing tables, and then records
+// `SCHEMA_VERSION`; that is correct only while the tables of the version before are a subset
+// of the tables of `SCHEMA_VERSION`.
+const _: () = assert!(SCHEMA_VERSION == 2);
 
-/// The oldest schema version whose broker can use the schema that [`DDL`] creates.
+/// The oldest schema version whose broker can use the schema that [`DDL`] creates. A version 1
+/// broker ignores the `producer_batch` table: it stores batches as before, and a resend that
+/// it stored is then answered as it was before the table, not with the stored offset.
 const OLDEST_COMPATIBLE_SCHEMA_VERSION: i32 = 1;
 
 static DDL: LazyLock<Cache> = LazyLock::new(|| {
@@ -1881,6 +1977,10 @@ static DDL: LazyLock<Cache> = LazyLock::new(|| {
         (
             "040-producer-detail.sql",
             include_sql!("ddl/040-producer-detail.sql"),
+        ),
+        (
+            "040-producer-batch.sql",
+            include_sql!("ddl/040-producer-batch.sql"),
         ),
         ("040-record.sql", include_sql!("ddl/040-record.sql")),
         ("040-txn-detail.sql", include_sql!("ddl/040-txn-detail.sql")),
@@ -1951,8 +2051,23 @@ async fn ensure_schema(db: &Database, busy_timeout: Duration) -> Result<()> {
     };
     debug!(?recorded);
 
-    if !should_create_schema(recorded, SCHEMA_VERSION)? {
-        return tx.commit().await.map_err(Into::into);
+    match schema_action(recorded, SCHEMA_VERSION)? {
+        SchemaAction::Keep => return tx.commit().await.map_err(Into::into),
+
+        SchemaAction::Migrate { from } => {
+            migrate_schema(&tx, from).await?;
+            tx.commit().await?;
+
+            info!(
+                from_schema_version = from,
+                schema_version = SCHEMA_VERSION,
+                "migrated the schema"
+            );
+
+            return Ok(());
+        }
+
+        SchemaAction::Create => (),
     }
 
     let has_tables = tx
@@ -1990,6 +2105,29 @@ async fn ensure_schema(db: &Database, busy_timeout: Duration) -> Result<()> {
     } else {
         info!(schema_version = SCHEMA_VERSION, "created the schema");
     }
+
+    Ok(())
+}
+
+/// Upgrades the schema of a database that records version `from` to [`SCHEMA_VERSION`], in the
+/// transaction `tx` of the caller. The transaction commits the new tables and the new version
+/// together, so a failed migration leaves the database as it was, and a migrated database
+/// is never migrated again.
+async fn migrate_schema(tx: &Transaction, from: i32) -> Result<()> {
+    match from {
+        1 => {
+            _ = tx.execute(DDL.get("040-producer-batch.sql")?, ()).await?;
+        }
+
+        recorded_version => return Err(Error::UnknownSchema { recorded_version }),
+    }
+
+    _ = tx
+        .execute(
+            SQL.get(sql::NISSHI_SCHEMA_VERSION_UPDATE)?,
+            [SCHEMA_VERSION],
+        )
+        .await?;
 
     Ok(())
 }
@@ -3274,8 +3412,10 @@ impl Storage for Delegate {
             sql::TXN_OFFSET_COMMIT_TP_DELETE_BY_TOPIC,
             sql::TXN_PRODUCE_OFFSET_DELETE_BY_TOPIC,
             sql::TXN_TOPITION_DELETE_BY_TOPIC,
+            sql::PRODUCER_BATCH_DELETE_BY_TOPIC,
             sql::PRODUCER_DETAIL_DELETE_BY_TOPIC,
             sql::TOPITION_DELETE_BY_TOPIC,
+=======
         ] {
             let rows = pc.execute(sql, (self.cluster.as_str(), topic_name)).await?;
 
@@ -7810,8 +7950,8 @@ mod tests {
         assert_eq!(
             (SCHEMA_VERSION, digest.as_str()),
             (
-                1,
-                "4b97d00984999b16629d9d0a7a6da18e8458adc6a57cd0affa36f407b819d1dd"
+                2,
+                "e7947b090777272ebdf28d2d5e7a1bbd7cc3e3316b868e02862f66093077c9a1"
             )
         );
         Ok(())
@@ -7923,8 +8063,8 @@ mod tests {
         Ok(())
     }
 
-    /// A newer release set up this file with a schema that this release can use. `ensure_schema`
-    /// must leave the tables and the recorded version as they are.
+    /// A file that records this release's version already has its tables. `ensure_schema` must
+    /// leave the tables, their rows and the recorded version as they are.
     #[tokio::test]
     async fn ensure_schema_keeps_a_file_that_records_a_version() -> Result<()> {
         let directory = tempdir()?;
@@ -7933,15 +8073,160 @@ mod tests {
             .await?;
         ensure_schema(&db, Duration::from_secs(5)).await?;
 
-        // This makes the file look as if a newer release set it up.
         _ = db
             .connect()?
-            .execute("update nisshi_schema_version set version = 2", ())
+            .execute("insert into cluster (name) values ('kept')", ())
+            .await?;
+
+        ensure_schema(&db, Duration::from_secs(5)).await?;
+
+        assert_eq!(recorded_version(&db).await?, Some(SCHEMA_VERSION));
+        assert_eq!(1, count(&db, "select count(*) from cluster").await?);
+
+        Ok(())
+    }
+
+    /// Returns the single number that `sql` selects.
+    async fn count(db: &Database, sql: &str) -> Result<i64> {
+        db.connect()?
+            .query(sql, ())
+            .await?
+            .next()
+            .await?
+            .map(|row| row.get::<i64>(0))
+            .transpose()?
+            .ok_or_else(|| Error::Message(String::from("no row")))
+    }
+
+    /// Makes `db` look as if a release of schema version 1 set it up: no `producer_batch`
+    /// table, and version 1 recorded.
+    async fn downgrade_to_version_1(db: &Database) -> Result<()> {
+        let connection = db.connect()?;
+        _ = connection.execute("drop table producer_batch", ()).await?;
+        _ = connection
+            .execute("update nisshi_schema_version set version = 1", ())
+            .await?;
+        Ok(())
+    }
+
+    /// A version 1 file is migrated to version 2 once: it gets the `producer_batch` table, the
+    /// version is recorded, and the rows it had are still there. A second start leaves it as
+    /// it is.
+    #[tokio::test]
+    async fn ensure_schema_migrates_version_1_to_version_2_once_and_keeps_the_data() -> Result<()> {
+        let directory = tempdir()?;
+        let db = libsql::Builder::new_local(directory.path().join("nisshi.db"))
+            .build()
+            .await?;
+        ensure_schema(&db, Duration::from_secs(5)).await?;
+        _ = db
+            .connect()?
+            .execute("insert into cluster (name) values ('before')", ())
+            .await?;
+        downgrade_to_version_1(&db).await?;
+        assert_eq!(recorded_version(&db).await?, Some(1));
+
+        ensure_schema(&db, Duration::from_secs(5)).await?;
+
+        assert_eq!(recorded_version(&db).await?, Some(2));
+        assert_eq!(
+            1,
+            count(&db, "select count(*) from cluster where name = 'before'").await?
+        );
+        assert_eq!(0, count(&db, "select count(*) from producer_batch").await?);
+
+        // a row of the new table survives the next start: the migration does not run again
+        _ = db
+            .connect()?
+            .execute(
+                "insert into producer_batch (base_sequence, record_count, base_offset) values (0, 1, 0)",
+                (),
+            )
             .await?;
 
         ensure_schema(&db, Duration::from_secs(5)).await?;
 
         assert_eq!(recorded_version(&db).await?, Some(2));
+        assert_eq!(1, count(&db, "select count(*) from producer_batch").await?);
+
+        Ok(())
+    }
+
+    /// A migration that fails changes nothing: no table, and the old version.
+    #[tokio::test]
+    async fn failed_migration_leaves_the_file_as_it_was() -> Result<()> {
+        let directory = tempdir()?;
+        let db = libsql::Builder::new_local(directory.path().join("nisshi.db"))
+            .build()
+            .await?;
+        ensure_schema(&db, Duration::from_secs(5)).await?;
+        downgrade_to_version_1(&db).await?;
+
+        // the last statement of the migration fails, after the new table was created
+        _ = db
+            .connect()?
+            .execute(
+                "create trigger refuse_update before update on nisshi_schema_version \
+                 begin select raise(abort, 'refused'); end",
+                (),
+            )
+            .await?;
+        assert!(ensure_schema(&db, Duration::from_secs(5)).await.is_err());
+
+        assert_eq!(recorded_version(&db).await?, Some(1));
+        assert_eq!(
+            0,
+            count(
+                &db,
+                "select count(*) from sqlite_schema where type = 'table' and name = 'producer_batch'"
+            )
+            .await?
+        );
+
+        Ok(())
+    }
+
+    /// A version that this release does not know is refused, and the file is not changed.
+    #[tokio::test]
+    async fn ensure_schema_refuses_an_unknown_version_and_leaves_the_file_alone() -> Result<()> {
+        for (version, expected) in [
+            (0, "UnknownSchema"),
+            (3, "NewerSchema"),
+            (99, "NewerSchema"),
+        ] {
+            let directory = tempdir()?;
+            let db = libsql::Builder::new_local(directory.path().join("nisshi.db"))
+                .build()
+                .await?;
+            ensure_schema(&db, Duration::from_secs(5)).await?;
+            _ = db
+                .connect()?
+                .execute(
+                    &format!(
+                        "update nisshi_schema_version set version = {version}, oldest_compatible_version = 1"
+                    ),
+                    (),
+                )
+                .await?;
+
+            let error = ensure_schema(&db, Duration::from_secs(5))
+                .await
+                .expect_err("the version is refused");
+            assert!(
+                format!("{error:?}").starts_with(expected),
+                "{version}: {error:?}"
+            );
+
+            assert_eq!(recorded_version(&db).await?, Some(version));
+            assert_eq!(
+                1,
+                count(
+                    &db,
+                    "select count(*) from sqlite_schema where name = 'producer_batch'"
+                )
+                .await?
+            );
+        }
 
         Ok(())
     }
@@ -8003,21 +8288,20 @@ mod tests {
         Ok(())
     }
 
-    /// A newer release set up this file with a schema that this release can't use. The broker must
-    /// stop at startup with an `IncompatibleSchema` error.
+    /// A newer release set up this file. The broker must stop at startup with a `NewerSchema`
+    /// error.
     #[tokio::test]
-    async fn factory_refuses_a_file_whose_schema_this_release_cannot_use() -> Result<()> {
+    async fn factory_refuses_a_file_whose_schema_is_newer_than_this_release() -> Result<()> {
         let directory = tempdir()?;
         let path = directory.path().join("nisshi.db");
         let db = libsql::Builder::new_local(&path).build().await?;
         ensure_schema(&db, Duration::from_secs(5)).await?;
 
-        // This makes the file look as if a newer release set it up with a schema that this
-        // release can't use.
+        // This makes the file look as if a newer release set it up.
         _ = db
             .connect()?
             .execute(
-                "update nisshi_schema_version set version = 2, oldest_compatible_version = 2",
+                "update nisshi_schema_version set version = 3, oldest_compatible_version = 3",
                 (),
             )
             .await?;
@@ -8040,7 +8324,7 @@ mod tests {
                 failure: StartupFailure::SchemaSetup,
                 source,
                 ..
-            }) => assert_matches!(*source, Error::IncompatibleSchema { .. }),
+            }) => assert_matches!(*source, Error::NewerSchema { .. }),
             Err(err) => panic!("expected the SchemaSetup failure, got {err:?}"),
             Ok(_) => panic!("expected the SchemaSetup failure, got a storage"),
         }
@@ -8119,6 +8403,136 @@ mod tests {
             .build()
             .and_then(TryInto::try_into)
             .map_err(Into::into)
+    }
+
+    fn idempotent_batch_at(
+        producer: &ProducerIdResponse,
+        sequence: i32,
+        records: i32,
+    ) -> Result<deflated::Batch> {
+        let mut builder = inflated::Batch::builder()
+            .producer_id(producer.id)
+            .producer_epoch(producer.epoch)
+            .base_sequence(sequence)
+            .last_offset_delta(records - 1);
+
+        for offset_delta in 0..records {
+            builder = builder.record(
+                Record::builder()
+                    .offset_delta(offset_delta)
+                    .value(Some(Bytes::from_static(b"idempotent"))),
+            );
+        }
+
+        builder
+            .build()
+            .and_then(TryInto::try_into)
+            .map_err(Into::into)
+    }
+
+    /// A batch is stored, and the broker restarts (the first engine is dropped, and a second one
+    /// opens the same file). The client sends the batch again: the answer is the stored offset,
+    /// and nothing is stored twice.
+    #[tokio::test]
+    async fn resend_after_a_restart_returns_the_stored_offset_and_stores_nothing() -> Result<()> {
+        let _guard = init_tracing()?;
+        let db_file = "resend-after-restart-test.db";
+        let _db_file_guard = DbFileGuard::new(db_file);
+        let (engine, topition) = engine_with_topic(db_file).await?;
+
+        let producer = engine.init_producer(None, 0, Some(-1), Some(-1)).await?;
+        assert_eq!(
+            0,
+            engine
+                .produce(None, &topition, idempotent_batch_at(&producer, 0, 2)?)
+                .await?
+        );
+        assert_eq!(
+            2,
+            engine
+                .produce(None, &topition, idempotent_batch_at(&producer, 2, 3)?)
+                .await?
+        );
+        drop(engine);
+
+        let restarted = Engine::builder()
+            .advertised_listener(Url::parse("tcp://127.0.0.1:9092")?)
+            .cluster("nisshi".to_owned())
+            .storage(Url::parse(&format!("file:///{db_file}"))?)
+            .node(12321)
+            .build()
+            .await?;
+
+        // the client lost the answers: both batches again, newest first
+        assert_eq!(
+            2,
+            restarted
+                .produce(None, &topition, idempotent_batch_at(&producer, 2, 3)?)
+                .await?
+        );
+        assert_eq!(
+            0,
+            restarted
+                .produce(None, &topition, idempotent_batch_at(&producer, 0, 2)?)
+                .await?
+        );
+
+        // the same first sequence with another record count is not a stored batch
+        assert_matches!(
+            restarted
+                .produce(None, &topition, idempotent_batch_at(&producer, 0, 1)?)
+                .await,
+            Err(Error::Api(ErrorCode::DuplicateSequenceNumber))
+        );
+
+        // nothing was stored twice: the next batch follows the five records
+        assert_eq!(
+            5,
+            restarted
+                .produce(None, &topition, idempotent_batch_at(&producer, 5, 1)?)
+                .await?
+        );
+
+        Ok(())
+    }
+
+    /// Only the last five batches of a producer on a partition are kept, as in Kafka.
+    #[tokio::test]
+    async fn only_the_last_five_batches_of_a_producer_are_kept() -> Result<()> {
+        let _guard = init_tracing()?;
+        let db_file = "resend-last-five-test.db";
+        let _db_file_guard = DbFileGuard::new(db_file);
+        let (engine, topition) = engine_with_topic(db_file).await?;
+
+        let producer = engine.init_producer(None, 0, Some(-1), Some(-1)).await?;
+        for sequence in 0..7 {
+            assert_eq!(
+                i64::from(sequence),
+                engine
+                    .produce(
+                        None,
+                        &topition,
+                        idempotent_batch_at(&producer, sequence, 1)?
+                    )
+                    .await?
+            );
+        }
+
+        // sequences 2 to 6 are kept
+        assert_eq!(
+            2,
+            engine
+                .produce(None, &topition, idempotent_batch_at(&producer, 2, 1)?)
+                .await?
+        );
+        assert_matches!(
+            engine
+                .produce(None, &topition, idempotent_batch_at(&producer, 1, 1)?)
+                .await,
+            Err(Error::Api(ErrorCode::DuplicateSequenceNumber))
+        );
+
+        Ok(())
     }
 
     /// An epoch below the limit bumps. At the limit, a fresh InitProducerId moves the

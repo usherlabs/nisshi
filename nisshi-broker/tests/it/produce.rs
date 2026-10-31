@@ -409,9 +409,9 @@ async fn non_txn_idempotent(storage: impl Storage + Clone) -> Result<()> {
 }
 
 /// Resends an idempotent batch. `retry_error` is the engine's answer to the
-/// resend: the object store remembers the producer's recent batches and answers
-/// `None` with the stored batch's offset, as Kafka does, and the SQL engines
-/// answer `DuplicateSequenceNumber` with no offset.
+/// resend: the object store and the SQLite engine remember the producer's recent
+/// batches and answer `None` with the stored batch's offset, as Kafka does, and
+/// the other SQL engines answer `DuplicateSequenceNumber` with no offset.
 async fn non_txn_idempotent_duplicate_sequence(
     storage: impl Storage + Clone,
     retry_error: ErrorCode,
@@ -563,6 +563,146 @@ async fn non_txn_idempotent_duplicate_sequence(
             .throttle_time_ms(Some(0))
             .node_endpoints(None),
         response
+    );
+
+    Ok(())
+}
+
+/// A client sends a batch and times out while the broker is still storing it, then sends the
+/// same batch again. The broker answers the resend as it answers the stored batch, with its
+/// base offset, and stores nothing twice. A resend that matches no stored batch is still refused.
+async fn non_txn_idempotent_resend_returns_the_stored_offset(
+    storage: impl Storage + Clone,
+) -> Result<()> {
+    let topic = &alphanumeric_string(15)[..];
+    let extensions = Extensions::default();
+
+    let create_topic = CreateTopicsValidationLayer::new().layer(CreateTopicsService {
+        storage: storage.clone(),
+    });
+
+    let response = create_topic
+        .serve(RequestInput {
+            request: CreateTopicsRequest::default()
+                .validate_only(Some(false))
+                .topics(Some(
+                    [CreatableTopic::default()
+                        .name(topic.into())
+                        .num_partitions(1)
+                        .replication_factor(1)
+                        .assignments(Some([].into()))
+                        .configs(Some([].into()))]
+                    .into(),
+                )),
+            extensions: extensions.clone(),
+        })
+        .await?;
+    assert_eq!(
+        ErrorCode::None,
+        ErrorCode::try_from(response.topics.as_deref().unwrap_or_default()[0].error_code)?
+    );
+
+    let init_producer_id = InitProducerIdService {
+        storage: storage.clone(),
+    };
+    let produce = ProduceService {
+        storage: storage.clone(),
+    };
+
+    let mut producers = Vec::new();
+    for _ in 0..2 {
+        producers.push(
+            init_producer_id
+                .serve(RequestInput {
+                    request: InitProducerIdRequest::default()
+                        .transactional_id(None)
+                        .transaction_timeout_ms(0)
+                        .producer_id(Some(-1))
+                        .producer_epoch(Some(-1)),
+                    extensions: extensions.clone(),
+                })
+                .await?
+                .producer_id,
+        );
+    }
+    let (first, second) = (producers[0], producers[1]);
+
+    async fn send(
+        produce: &ProduceService<impl Storage + Clone>,
+        topic: &str,
+        producer_id: i64,
+        base_sequence: i32,
+        records: usize,
+    ) -> Result<(ErrorCode, i64)> {
+        let mut batch = inflated::Batch::builder()
+            .producer_id(producer_id)
+            .base_sequence(base_sequence)
+            .last_offset_delta(i32::try_from(records)? - 1);
+        for delta in 0..records {
+            batch = batch.record(
+                Record::builder()
+                    .offset_delta(i32::try_from(delta)?)
+                    .value(Bytes::from_static(b"Lorem ipsum dolor sit amet").into()),
+            );
+        }
+
+        let response = produce
+            .serve(RequestInput {
+                request: ProduceRequest::default()
+                    .transactional_id(None)
+                    .acks(i16::from(Ack::Leader))
+                    .timeout_ms(0)
+                    .topic_data(topic_data(topic, 0, batch)?),
+                extensions: Extensions::default(),
+            })
+            .await?;
+
+        let partition = &response.responses.unwrap_or_default()[0]
+            .partition_responses
+            .clone()
+            .unwrap_or_default()[0];
+
+        Ok((
+            ErrorCode::try_from(partition.error_code)?,
+            partition.base_offset,
+        ))
+    }
+
+    assert_eq!(
+        (ErrorCode::None, 0),
+        send(&produce, topic, first, 0, 2).await?
+    );
+    assert_eq!(
+        (ErrorCode::None, 2),
+        send(&produce, topic, second, 0, 1).await?
+    );
+
+    // the resend of the first batch: the stored offset, not the end of the log
+    assert_eq!(
+        (ErrorCode::None, 0),
+        send(&produce, topic, first, 0, 2).await?
+    );
+    assert_eq!(
+        (ErrorCode::None, 2),
+        send(&produce, topic, second, 0, 1).await?
+    );
+
+    // nothing was stored twice: the next batch of the first producer follows at offset 3
+    assert_eq!(
+        (ErrorCode::None, 3),
+        send(&produce, topic, first, 2, 1).await?
+    );
+    let stored = fetch_batches(storage, topic, 0)
+        .await?
+        .iter()
+        .map(|batch| batch.record_count)
+        .sum::<u32>();
+    assert_eq!(4, stored);
+
+    // the same first sequence with another record count is not the stored batch
+    assert_eq!(
+        (ErrorCode::DuplicateSequenceNumber, -1),
+        send(&produce, topic, first, 0, 1).await?
     );
 
     Ok(())
@@ -2109,8 +2249,21 @@ mod lite {
 
         let storage = storage_container(cluster_id, broker_id).await?;
 
-        super::non_txn_idempotent_duplicate_sequence(storage, ErrorCode::DuplicateSequenceNumber)
-            .await?;
+        super::non_txn_idempotent_duplicate_sequence(storage, ErrorCode::None).await?;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn non_txn_idempotent_resend_returns_the_stored_offset() -> Result<()> {
+        let _guard = init_tracing()?;
+
+        let cluster_id = Uuid::now_v7();
+        let broker_id = rng().random_range(0..i32::MAX);
+
+        let storage = storage_container(cluster_id, broker_id).await?;
+
+        super::non_txn_idempotent_resend_returns_the_stored_offset(storage).await?;
 
         Ok(())
     }

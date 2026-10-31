@@ -286,6 +286,7 @@ pub(crate) mod maintain_vacuum;
 pub(crate) mod nisshi_schema_version_select;
 pub(crate) mod pg_nisshi_schema_version_exists;
 pub(crate) mod pg_record_fetch;
+pub(crate) mod producer_batch_select;
 pub(crate) mod producer_epoch_current_for_producer;
 pub(crate) mod producer_epoch_for_current_txn;
 pub(crate) mod producer_epoch_insert;
@@ -482,6 +483,7 @@ queries! {
         pg_nisshi_schema_version_exists::QUERY = "pg" / "nisshi_schema_version_exists.sql",
         pg_record_fetch::KEYED_QUERY = "pg" / "record_fetch_keyed.sql",
         pg_record_fetch::QUERY = "pg" / "record_fetch.sql",
+        producer_batch_select::QUERY = "sql" / "producer_batch_select.sql",
         producer_epoch_current_for_producer::QUERY = "sql" / "producer_epoch_current_for_producer.sql",
         producer_epoch_for_current_txn::QUERY = "sql" / "producer_epoch_for_current_txn.sql",
         producer_epoch_insert::QUERY = "sql" / "producer_epoch_insert.sql",
@@ -533,11 +535,15 @@ queries! {
         LITE_VACUUM_INTO = "lite" / "vacuum_into.sql",
         NISSHI_SCHEMA_VERSION_CREATE = "sql" / "nisshi_schema_version_create.sql",
         NISSHI_SCHEMA_VERSION_INSERT = "sql" / "nisshi_schema_version_insert.sql",
+        NISSHI_SCHEMA_VERSION_UPDATE = "sql" / "nisshi_schema_version_update.sql",
         PG_SEARCH_PATH_SET_TO_CLUSTER_NAMESPACE = "pg" / "search_path_set_to_cluster_namespace.sql",
         PING = "sql" / "ping.sql",
         POLICY_COMPACT = "sql" / "policy_compact.sql",
         POLICY_DELETE = "sql" / "policy_delete.sql",
         POLICY_DELETE_BYTES = "sql" / "policy_delete_bytes.sql",
+        PRODUCER_BATCH_DELETE_BY_TOPIC = "sql" / "producer_batch_delete_by_topic.sql",
+        PRODUCER_BATCH_INSERT = "sql" / "producer_batch_insert.sql",
+        PRODUCER_BATCH_PRUNE = "sql" / "producer_batch_prune.sql",
         PRODUCER_DETAIL_DELETE_BY_TOPIC = "sql" / "producer_detail_delete_by_topic.sql",
         PRODUCER_DETAIL_INSERT = "sql" / "producer_detail_insert.sql",
         PRODUCER_EPOCH_INSERT_GIVEN = "sql" / "producer_epoch_insert_given.sql",

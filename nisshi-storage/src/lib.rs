@@ -396,6 +396,18 @@ pub enum Error {
         schema_version: i32,
     },
 
+    /// The database records schema `recorded_version`, which is newer than `schema_version`. A
+    /// broker of `schema_version` doesn't open it, whatever it could use of it.
+    NewerSchema {
+        recorded_version: i32,
+        schema_version: i32,
+    },
+
+    /// The database records schema `recorded_version`, which no release has used.
+    UnknownSchema {
+        recorded_version: i32,
+    },
+
     InsufficientCapacity(#[from] InsufficientCapacity),
     Io(Arc<io::Error>),
 
@@ -672,6 +684,8 @@ impl Error {
             | Self::NoEngineForScheme { .. }
             | Self::IncompatibleSchema { .. }
             | Self::OutdatedSchema { .. }
+            | Self::NewerSchema { .. }
+            | Self::UnknownSchema { .. }
             | Self::InsufficientCapacity(_)
             | Self::LessThanBaseOffset { .. }
             | Self::LessThanLastOffset { .. }

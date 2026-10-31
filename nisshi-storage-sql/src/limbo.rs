@@ -3669,13 +3669,14 @@ mod tests {
 
         // Turso doesn't run these queries. The first three use PostgreSQL's syntax, and Turso runs
         // `watermark_select_for_write::LITE_QUERY` instead of `watermark_select_for_write::QUERY`.
-        // The other two read tables that Turso's schema doesn't have.
+        // The others read tables that Turso's schema doesn't have.
         let skipped = [
             txn_detail_select_status_for_update::QUERY.key(),
             txn_detail_select_timed_out::QUERY.key(),
             watermark_select_for_write::QUERY.key(),
             nisshi_schema_version_select::QUERY.key(),
             scram_credential_select::QUERY.key(),
+            sql::producer_batch_select::QUERY.key(),
         ];
         let checks = RowCheck::in_folders(&["sql", "lite"], &skipped);
 
