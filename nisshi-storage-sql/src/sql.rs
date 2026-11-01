@@ -192,6 +192,10 @@ pub(crate) static SQL: LazyLock<Cache> = LazyLock::new(|| {
             include_sql!("sql/nisshi_schema_version_select.sql"),
         ),
         (
+            "nisshi_schema_version_update.sql",
+            include_sql!("sql/nisshi_schema_version_update.sql"),
+        ),
+        (
             "pg/nisshi_schema_version_exists.sql",
             include_sql!("pg/nisshi_schema_version_exists.sql"),
         ),
@@ -206,6 +210,22 @@ pub(crate) static SQL: LazyLock<Cache> = LazyLock::new(|| {
             include_sql!("sql/policy_delete_bytes.sql"),
         ),
         ("ping.sql", "select 1 + 1".to_string()),
+        (
+            "producer_batch_delete_by_topic.sql",
+            include_sql!("sql/producer_batch_delete_by_topic.sql"),
+        ),
+        (
+            "producer_batch_insert.sql",
+            include_sql!("sql/producer_batch_insert.sql"),
+        ),
+        (
+            "producer_batch_prune.sql",
+            include_sql!("sql/producer_batch_prune.sql"),
+        ),
+        (
+            "producer_batch_select.sql",
+            include_sql!("sql/producer_batch_select.sql"),
+        ),
         (
             "producer_detail_delete_by_topic.sql",
             include_sql!("sql/producer_detail_delete_by_topic.sql"),

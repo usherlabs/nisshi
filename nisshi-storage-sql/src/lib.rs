@@ -31,9 +31,6 @@ mod sql;
 mod database_file;
 
 #[cfg(feature = "libsql")]
-mod recent_batches;
-
-#[cfg(feature = "libsql")]
 pub mod lite;
 
 #[cfg(feature = "turso")]
