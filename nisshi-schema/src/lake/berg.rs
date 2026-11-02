@@ -136,6 +136,7 @@ pub struct Builder<C = PhantomData<Url>, L = PhantomData<Url>, R = PhantomData<R
     warehouse: Option<String>,
     catalog_token: CatalogTokenSource,
     flat_columns: bool,
+    key_batch_identity: bool,
 }
 
 impl<C, L, R> Builder<C, L, R> {
@@ -148,6 +149,7 @@ impl<C, L, R> Builder<C, L, R> {
             warehouse: self.warehouse,
             catalog_token: self.catalog_token,
             flat_columns: self.flat_columns,
+            key_batch_identity: self.key_batch_identity,
         }
     }
 
@@ -160,6 +162,7 @@ impl<C, L, R> Builder<C, L, R> {
             warehouse: self.warehouse,
             catalog_token: self.catalog_token,
             flat_columns: self.flat_columns,
+            key_batch_identity: self.key_batch_identity,
         }
     }
 
@@ -172,6 +175,7 @@ impl<C, L, R> Builder<C, L, R> {
             warehouse: self.warehouse,
             catalog_token: self.catalog_token,
             flat_columns: self.flat_columns,
+            key_batch_identity: self.key_batch_identity,
         }
     }
 
@@ -185,6 +189,19 @@ impl<C, L, R> Builder<C, L, R> {
 
     /// Write the fields of each record's value as top-level columns, instead of
     /// the nested `value` column. Only schemas that are JSON Schemas are supported.
+    /// Recognise a batch that is already in the table by its topic, partition, keys and values,
+    /// when every record has a key, instead of by the producer that sent it. A producer that
+    /// restarts, or that sends a batch again as a new request, sends it with another producer
+    /// id and other sequence numbers, timestamps and offsets, but with the same keys and values.
+    /// Only for keys that are unique to a send: without them two batches that carry the same
+    /// values would be one.
+    pub fn key_batch_identity(self, key_batch_identity: bool) -> Self {
+        Self {
+            key_batch_identity,
+            ..self
+        }
+    }
+
     pub fn flat_columns(self, flat_columns: bool) -> Self {
         Self {
             flat_columns,
@@ -218,6 +235,7 @@ pub struct Iceberg {
     tables: Arc<Mutex<HashMap<String, Table>>>,
     schema_registry: Registry,
     flat_columns: bool,
+    key_batch_identity: bool,
 }
 
 impl Iceberg {
@@ -234,6 +252,7 @@ impl Iceberg {
             tables: Arc::new(Mutex::new(HashMap::new())),
             schema_registry: value.schema_registry,
             flat_columns: value.flat_columns,
+            key_batch_identity: value.key_batch_identity,
         })
     }
 }
@@ -739,7 +758,14 @@ impl LakeHouse for Iceberg {
 
         // A produce that is stored again after its broker transaction failed finds its batch
         // in the table: the catalog commit is not undone by that failure.
-        let batch_id = batch_id(partition, offset, inflated);
+        let batch_id = self
+            .key_batch_identity
+            .then(|| inflated.key_identity(topic, partition))
+            .flatten()
+            .map_or_else(
+                || batch_id(partition, offset, inflated),
+                |identity| format!("{partition}:k{identity}"),
+            );
         if has_batch(&table, &batch_id) {
             debug!(batch_id, "batch already in the table");
             return Ok(());
@@ -1291,6 +1317,7 @@ mod tests {
             tables: Arc::default(),
             schema_registry: Registry::from_str("memory://")?,
             flat_columns: false,
+            key_batch_identity: false,
         })
     }
 
@@ -1391,14 +1418,20 @@ mod tests {
         namespace: &str,
         value_schema: Value,
         flat_columns: bool,
+        keyed: bool,
     ) -> Result<Iceberg> {
+        let properties = if keyed {
+            json!({"key": {"type": "string"}, "value": value_schema})
+        } else {
+            json!({"value": value_schema})
+        };
         let object_store = InMemory::new();
         _ = object_store
             .put(
                 &ObjectPath::from(format!("{STORE_TOPIC}.json")),
                 serde_json::to_vec(&json!({
                     "type": "object",
-                    "properties": {"value": value_schema}
+                    "properties": properties
                 }))
                 .map(Bytes::from)
                 .map(PutPayload::from)?,
@@ -1411,6 +1444,7 @@ mod tests {
             tables: Arc::default(),
             schema_registry: Registry::new(object_store),
             flat_columns,
+            key_batch_identity: false,
         })
     }
 
@@ -1423,6 +1457,7 @@ mod tests {
             Arc::new(catalog),
             &alphanumeric_string(5),
             quantity_schema(),
+            false,
             false,
         )
         .await
@@ -1476,6 +1511,48 @@ mod tests {
         }
 
         batch.build().map_err(Into::into)
+    }
+
+    /// A batch whose records are keyed as the collectors key a send: `<send id>:<position>`.
+    fn keyed_batch(
+        producer_id: i64,
+        sequence: i32,
+        base_timestamp: i64,
+        send_id: &str,
+        quantities: &[i64],
+    ) -> Result<Batch> {
+        let mut batch = Batch::builder()
+            .producer_id(producer_id)
+            .base_sequence(sequence)
+            .base_timestamp(base_timestamp);
+
+        for (position, quantity) in quantities.iter().enumerate() {
+            batch = batch.record(
+                Record::builder()
+                    .key(Some(Bytes::from(format!("\"{send_id}:{position}\""))))
+                    .value(
+                        serde_json::to_vec(&json!({"quantity": quantity}))
+                            .map(Bytes::from)
+                            .map(Into::into)?,
+                    ),
+            );
+        }
+
+        batch.build().map_err(Into::into)
+    }
+
+    async fn keyed_lake(key_batch_identity: bool) -> Result<Iceberg> {
+        Ok(Iceberg {
+            key_batch_identity,
+            ..store_lake(
+                Arc::new(CatalogWithMissedChecks::new(0, 0).await?),
+                &alphanumeric_string(5),
+                quantity_schema(),
+                false,
+                true,
+            )
+            .await?
+        })
     }
 
     async fn store_batch(lake: &Iceberg, offset: i64, batch: &Batch) -> Result<()> {
@@ -1661,6 +1738,79 @@ mod tests {
         Ok(())
     }
 
+    /// The collector of a send that the lake holds already (the broker's own transaction was
+    /// lost, or the first request had no answer by its deadline) sends it again: as a new
+    /// request of the same producer, or as a request of a producer that started after a
+    /// restart. The keys and values are those of the send; the producer, sequence, timestamps
+    /// and offset are not.
+    #[tokio::test]
+    async fn resend_of_a_send_by_another_producer_or_as_a_new_request_is_stored_once() -> Result<()>
+    {
+        let lake = keyed_lake(true).await?;
+
+        store_batch(
+            &lake,
+            100,
+            &keyed_batch(7, 40, 1_000, "send-a", &[1, 2, 3])?,
+        )
+        .await?;
+        // the same producer, a new request: the next sequence, other timestamps and offset
+        store_batch(
+            &lake,
+            104,
+            &keyed_batch(7, 43, 5_000, "send-a", &[1, 2, 3])?,
+        )
+        .await?;
+        // a producer that started after a restart
+        store_batch(
+            &lake,
+            100,
+            &keyed_batch(21, 0, 9_000, "send-a", &[1, 2, 3])?,
+        )
+        .await?;
+
+        assert_eq!(vec![1, 2, 3], stored_quantities(&lake).await?);
+        assert_eq!(1, snapshot_count(&lake).await?);
+
+        Ok(())
+    }
+
+    /// Our keys carry the id of a send, so the same values under the keys of another send are
+    /// another batch.
+    #[tokio::test]
+    async fn the_same_values_under_the_keys_of_another_send_are_stored() -> Result<()> {
+        let lake = keyed_lake(true).await?;
+
+        store_batch(&lake, 0, &keyed_batch(7, 0, 1_000, "send-a", &[5, 5])?).await?;
+        store_batch(&lake, 2, &keyed_batch(7, 2, 1_000, "send-b", &[5, 5])?).await?;
+        store_batch(&lake, 4, &keyed_batch(7, 4, 1_000, "send-b", &[5])?).await?;
+
+        assert_eq!(vec![5; 5], stored_quantities(&lake).await?);
+        assert_eq!(3, snapshot_count(&lake).await?);
+
+        Ok(())
+    }
+
+    /// The identity by keys is opt-in, and a batch without keys never has it: two batches of
+    /// the same values and no keys are two batches.
+    #[tokio::test]
+    async fn batches_are_not_recognised_by_their_keys_unless_asked_and_keyed() -> Result<()> {
+        let unasked = keyed_lake(false).await?;
+        store_batch(&unasked, 0, &keyed_batch(7, 0, 1_000, "send-a", &[1])?).await?;
+        store_batch(&unasked, 1, &keyed_batch(8, 0, 2_000, "send-a", &[1])?).await?;
+        assert_eq!(vec![1, 1], stored_quantities(&unasked).await?);
+
+        let keyless = Iceberg {
+            key_batch_identity: true,
+            ..nested_lake(CatalogWithMissedChecks::new(0, 0).await?).await?
+        };
+        store_batch(&keyless, 0, &quantities(&[1])?).await?;
+        store_batch(&keyless, 1, &quantities(&[1])?).await?;
+        assert_eq!(vec![1, 1], stored_quantities(&keyless).await?);
+
+        Ok(())
+    }
+
     /// The manifests of earlier commits are not opened by a commit: the new snapshot copies the
     /// manifest list entries and adds one manifest. With the manifests of every earlier commit
     /// gone from storage, the next commit still succeeds. A commit that checks the new file against
@@ -1762,6 +1912,7 @@ mod tests {
                 }
             }),
             true,
+            false,
         )
         .await?;
 

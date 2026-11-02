@@ -47,6 +47,7 @@ lz4.workspace = true
 nisshi-model.workspace = true
 rama.workspace = true
 serde.workspace = true
+sha2.workspace = true
 snap.workspace = true
 thiserror.workspace = true
 tracing-subscriber.workspace = true

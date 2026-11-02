@@ -3676,6 +3676,7 @@ mod tests {
             watermark_select_for_write::QUERY.key(),
             nisshi_schema_version_select::QUERY.key(),
             scram_credential_select::QUERY.key(),
+            sql::batch_identity_select::QUERY.key(),
             sql::producer_batch_select::QUERY.key(),
         ];
         let checks = RowCheck::in_folders(&["sql", "lite"], &skipped);

@@ -263,6 +263,49 @@ impl Batch {
         self.attributes & BatchAttribute::CONTROL_BITMASK == BatchAttribute::CONTROL_BITMASK
     }
 
+    /// The identity of what this batch carries, for recognising a batch that a producer sends
+    /// again: a SHA-256 over the topic, the partition and the key and the value of each record,
+    /// in order, in hex. It leaves out everything that a producer or a broker assigns, so a
+    /// resend by another producer, with other sequence numbers, timestamps or offsets, has the
+    /// same identity.
+    ///
+    /// Returns `None` when a record has no key. Without keys two different batches can carry the
+    /// same values, so the values alone do not tell a batch that was sent twice from two batches.
+    /// A key that is unique to a send (a UUID and a position) does.
+    pub fn key_identity(&self, topic: &str, partition: i32) -> Option<String> {
+        use sha2::{Digest as _, Sha256};
+
+        fn update(digest: &mut Sha256, bytes: &[u8]) {
+            digest.update((bytes.len() as u64).to_be_bytes());
+            digest.update(bytes);
+        }
+
+        let mut digest = Sha256::new();
+        update(&mut digest, topic.as_bytes());
+        digest.update(partition.to_be_bytes());
+        digest.update((self.records.len() as u64).to_be_bytes());
+
+        for record in &self.records {
+            update(&mut digest, record.key.as_deref()?);
+
+            match record.value.as_deref() {
+                Some(value) => {
+                    digest.update([1]);
+                    update(&mut digest, value);
+                }
+                None => digest.update([0]),
+            }
+        }
+
+        Some(
+            digest
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        )
+    }
+
     pub fn compression(&self) -> Result<Compression> {
         Compression::try_from(self.attributes)
     }
@@ -1213,6 +1256,102 @@ mod tests {
     fn max_record_timestamp_of_log_append_time_is_the_header() -> Result<()> {
         let batch = timestamped(TimestampType::LogAppendTime, 1_000, 2_000, &[0, 5_000])?;
         assert_eq!(2_000, batch.max_record_timestamp());
+
+        Ok(())
+    }
+
+    fn producer_keyed(
+        producer_id: i64,
+        sequence: i32,
+        base_timestamp: i64,
+        records: &[(Option<&'static [u8]>, &'static [u8])],
+    ) -> Result<Batch> {
+        let mut batch = Batch::builder()
+            .producer_id(producer_id)
+            .base_sequence(sequence)
+            .base_timestamp(base_timestamp);
+
+        for (key, value) in records {
+            batch = batch.record(
+                Record::builder()
+                    .key(key.map(Bytes::from_static))
+                    .value(Some(Bytes::from_static(value))),
+            );
+        }
+
+        batch.build()
+    }
+
+    #[test]
+    fn key_identity_ignores_what_a_producer_or_a_broker_assigns() -> Result<()> {
+        let records = [
+            (Some(&b"u:0"[..]), &b"a"[..]),
+            (Some(&b"u:1"[..]), &b"b"[..]),
+        ];
+        let first = producer_keyed(7, 10, 1_000, &records)?.key_identity("t", 0);
+        assert!(first.is_some());
+
+        // another producer, another sequence, another base timestamp, another offset
+        let resend = Batch {
+            base_offset: 99,
+            ..producer_keyed(8, 0, 9_000, &records)?
+        };
+        assert_eq!(first, resend.key_identity("t", 0));
+
+        Ok(())
+    }
+
+    #[test]
+    fn key_identity_changes_with_the_topic_the_partition_the_keys_the_values_and_their_order()
+    -> Result<()> {
+        let a = [
+            (Some(&b"u:0"[..]), &b"a"[..]),
+            (Some(&b"u:1"[..]), &b"b"[..]),
+        ];
+        let identity = producer_keyed(7, 0, 0, &a)?.key_identity("t", 0);
+
+        for other in [
+            producer_keyed(7, 0, 0, &a)?.key_identity("t2", 0),
+            producer_keyed(7, 0, 0, &a)?.key_identity("t", 1),
+            // the same values under the keys of another send
+            producer_keyed(
+                7,
+                0,
+                0,
+                &[
+                    (Some(&b"v:0"[..]), &b"a"[..]),
+                    (Some(&b"v:1"[..]), &b"b"[..]),
+                ],
+            )?
+            .key_identity("t", 0),
+            producer_keyed(
+                7,
+                0,
+                0,
+                &[
+                    (Some(&b"u:0"[..]), &b"a"[..]),
+                    (Some(&b"u:1"[..]), &b"c"[..]),
+                ],
+            )?
+            .key_identity("t", 0),
+            producer_keyed(7, 0, 0, &[a[1], a[0]])?.key_identity("t", 0),
+            producer_keyed(7, 0, 0, &a[..1])?.key_identity("t", 0),
+        ] {
+            assert_ne!(identity, other);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn a_batch_with_a_record_without_a_key_has_no_key_identity() -> Result<()> {
+        let batch = producer_keyed(
+            7,
+            0,
+            0,
+            &[(Some(&b"u:0"[..]), &b"a"[..]), (None, &b"b"[..])],
+        )?;
+        assert_eq!(None, batch.key_identity("t", 0));
 
         Ok(())
     }

@@ -408,6 +408,13 @@ pub(super) enum Lake {
         /// Fields declared as `type: string` with `format: date-time` become timestamps.
         #[arg(long, env = "ICEBERG_FLAT_COLUMNS")]
         flat_columns: bool,
+
+        /// Recognise a batch that is in the table already by its keys and values, when every
+        /// record has a key, and not by the producer that sent it: a batch sent again by a
+        /// producer that restarted, or as a new request, is stored once. Use it only when
+        /// the keys are unique to a send, as the mae collectors' are.
+        #[arg(long, env = "ICEBERG_KEY_BATCH_IDENTITY")]
+        key_batch_identity: bool,
     },
 
     /// Schema topics are written as Delta Lake tables
@@ -573,6 +580,7 @@ impl Arg {
                 warehouse,
                 catalog_token,
                 flat_columns,
+                key_batch_identity,
             }) => Some(
                 nisshi_schema::lake::House::iceberg()
                     .location(location.into_inner())
@@ -586,6 +594,7 @@ impl Arg {
                     .warehouse(warehouse)
                     .catalog_token(catalog_token.map(RedactedToken::into_inner))
                     .flat_columns(flat_columns)
+                    .key_batch_identity(key_batch_identity)
                     .build()
                     .await?,
             ),
@@ -1406,6 +1415,7 @@ mod tests {
                     warehouse: None,
                     catalog_token: None,
                     flat_columns: false,
+                    key_batch_identity: false,
                 }
             }
         }
@@ -1528,6 +1538,29 @@ mod tests {
         #[test]
         fn flag_turns_on_flat_columns() {
             assert!(flat_columns(&["--flat-columns"]));
+        }
+
+        #[test]
+        fn key_batch_identity_is_off_unless_asked() {
+            let identity = |extra: &[&str]| {
+                let args = ["nisshi", "iceberg", "--location", "file://./lake"]
+                    .into_iter()
+                    .chain(["--catalog", "http://localhost:8181/"])
+                    .chain(extra.iter().copied());
+
+                match Arg::try_parse_from(args)
+                    .unwrap_or_else(|error| panic!("parse: {error}"))
+                    .command
+                {
+                    Some(Lake::Iceberg {
+                        key_batch_identity, ..
+                    }) => key_batch_identity,
+                    other => panic!("expected iceberg command, got {other:?}"),
+                }
+            };
+
+            assert!(!identity(&[]));
+            assert!(identity(&["--key-batch-identity"]));
         }
     }
 

@@ -269,6 +269,7 @@ impl<R: driver::DriverRowCursor, T: QueryRow> QueryRowCursor<R, T> {
     }
 }
 
+pub(crate) mod batch_identity_select;
 pub(crate) mod consumer_group_detail;
 pub(crate) mod consumer_group_detail_insert;
 pub(crate) mod consumer_group_select;
@@ -463,6 +464,7 @@ const fn const_str_eq(left: &str, right: &str) -> bool {
 
 queries! {
     rows {
+        batch_identity_select::QUERY = "sql" / "batch_identity_select.sql",
         consumer_group_detail::QUERY = "sql" / "consumer_group_detail.sql",
         consumer_group_detail_insert::QUERY = "sql" / "consumer_group_detail_insert.sql",
         consumer_group_select::QUERY = "sql" / "consumer_group_select.sql",
@@ -519,6 +521,9 @@ queries! {
         watermark_select_for_write::QUERY = "sql" / "watermark_select_for_write.sql",
     }
     plain {
+        BATCH_IDENTITY_DELETE_BY_TOPIC = "sql" / "batch_identity_delete_by_topic.sql",
+        BATCH_IDENTITY_INSERT = "sql" / "batch_identity_insert.sql",
+        BATCH_IDENTITY_PRUNE = "sql" / "batch_identity_prune.sql",
         CONSUMER_GROUP_DELETE = "sql" / "consumer_group_delete.sql",
         CONSUMER_GROUP_DETAIL_DELETE_BY_CG = "sql" / "consumer_group_detail_delete_by_cg.sql",
         CONSUMER_GROUP_INSERT = "sql" / "consumer_group_insert.sql",
