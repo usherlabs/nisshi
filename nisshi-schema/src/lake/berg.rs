@@ -470,10 +470,17 @@ fn with_catalog_field_ids(record_batch: RecordBatch) -> Result<RecordBatch> {
     RecordBatch::try_new(schema, columns).map_err(Into::into)
 }
 
-/// Snapshot summary property that identifies the Kafka batch a snapshot appended: the
-/// partition, the offset of its first record and a digest of its contents. It is how a
-/// store that fails after the catalog applied the commit finds that the batch is
-/// already in the table.
+/// Snapshot summary property that identifies the Kafka batch a snapshot appended. It is how a
+/// store that fails after the catalog applied the commit finds that the batch is already in
+/// the table.
+///
+/// A producer that sends a batch again after a failure sends the same batch with the same
+/// producer, epoch and first sequence, but a client encodes it again, with new timestamps, and
+/// the broker may place it at another offset. So the id of a batch from an idempotent
+/// producer is its partition, producer, epoch, first sequence and a digest of its keys and
+/// values, and has neither a timestamp nor an offset. A batch without a producer id has no
+/// identity that survives a resend, and two such batches can carry the same keys and values,
+/// so its id is the offset of its first record and a digest of everything in it.
 const BATCH_ID_PROPERTY: &str = "nisshi.batch-id";
 
 fn batch_id(partition: i32, offset: i64, batch: &Batch) -> String {
@@ -488,21 +495,37 @@ fn batch_id(partition: i32, offset: i64, batch: &Batch) -> String {
         }
     }
 
+    let idempotent = batch.producer_id >= 0 && batch.base_sequence >= 0;
+
     let mut digest = Sha256::new();
     digest.update(batch.producer_id.to_be_bytes());
     digest.update(batch.producer_epoch.to_be_bytes());
     digest.update(batch.base_sequence.to_be_bytes());
-    digest.update(batch.base_timestamp.to_be_bytes());
+    if !idempotent {
+        digest.update(batch.base_timestamp.to_be_bytes());
+    }
     digest.update((batch.records.len() as u64).to_be_bytes());
 
     for record in &batch.records {
-        digest.update(record.timestamp_delta.to_be_bytes());
-        digest.update(record.offset_delta.to_be_bytes());
+        if !idempotent {
+            digest.update(record.timestamp_delta.to_be_bytes());
+            digest.update(record.offset_delta.to_be_bytes());
+        }
         update_optional(&mut digest, record.key.as_deref());
         update_optional(&mut digest, record.value.as_deref());
     }
 
-    format!("{partition}:{offset}:{:x}", digest.finalize())
+    if idempotent {
+        format!(
+            "{partition}:i{}.{}.{}:{:x}",
+            batch.producer_id,
+            batch.producer_epoch,
+            batch.base_sequence,
+            digest.finalize()
+        )
+    } else {
+        format!("{partition}:{offset}:{:x}", digest.finalize())
+    }
 }
 
 fn has_batch(table: &Table, batch_id: &str) -> bool {
@@ -1427,6 +1450,34 @@ mod tests {
         )
     }
 
+    /// A batch from an idempotent producer: its producer, epoch and first sequence stay the same
+    /// when a client sends it again, and its timestamps do not.
+    fn producer_batch(
+        producer_id: i64,
+        epoch: i16,
+        sequence: i32,
+        base_timestamp: i64,
+        quantities: &[i64],
+    ) -> Result<Batch> {
+        let mut batch = Batch::builder()
+            .producer_id(producer_id)
+            .producer_epoch(epoch)
+            .base_sequence(sequence)
+            .base_timestamp(base_timestamp);
+
+        for quantity in quantities {
+            batch = batch.record(
+                Record::builder().value(
+                    serde_json::to_vec(&json!({"quantity": quantity}))
+                        .map(Bytes::from)
+                        .map(Into::into)?,
+                ),
+            );
+        }
+
+        batch.build().map_err(Into::into)
+    }
+
     async fn store_batch(lake: &Iceberg, offset: i64, batch: &Batch) -> Result<()> {
         lake.store(
             STORE_TOPIC,
@@ -1567,6 +1618,45 @@ mod tests {
         assert_eq!(vec![1, 2, 3, 4], stored_quantities(&lake).await?);
         let paths = data_file_paths(&lake).await?;
         assert_eq!(2, paths.len(), "{paths:?}");
+
+        Ok(())
+    }
+
+    /// A producer that sends a batch again after its broker restarted sends the same batch,
+    /// encoded again with new timestamps, and the broker may place it at another offset. The
+    /// first attempt reached the catalog, but its broker transaction did not commit, so the
+    /// batch is in the table once already.
+    #[tokio::test]
+    async fn resend_of_an_idempotent_batch_with_other_timestamps_at_another_offset_is_stored_once()
+    -> Result<()> {
+        let lake = nested_lake(CatalogWithMissedChecks::new(0, 0).await?).await?;
+
+        store_batch(&lake, 808, &producer_batch(7, 0, 809, 1_000, &[1, 2])?).await?;
+        store_batch(&lake, 900, &producer_batch(7, 0, 809, 6_000, &[1, 2])?).await?;
+
+        assert_eq!(vec![1, 2], stored_quantities(&lake).await?);
+        assert_eq!(1, snapshot_count(&lake).await?);
+
+        Ok(())
+    }
+
+    /// Batches that carry the same keys and values are not the same batch when the producer,
+    /// its epoch or its sequence differ, or when there is no producer: a producer may send a
+    /// value twice on purpose.
+    #[tokio::test]
+    async fn batches_with_the_same_values_are_stored_unless_they_are_one_producer_batch()
+    -> Result<()> {
+        let lake = nested_lake(CatalogWithMissedChecks::new(0, 0).await?).await?;
+
+        store_batch(&lake, 0, &producer_batch(7, 0, 0, 1_000, &[5])?).await?;
+        store_batch(&lake, 1, &producer_batch(7, 0, 1, 1_000, &[5])?).await?;
+        store_batch(&lake, 2, &producer_batch(7, 1, 1, 1_000, &[5])?).await?;
+        store_batch(&lake, 3, &producer_batch(8, 0, 1, 1_000, &[5])?).await?;
+        store_batch(&lake, 4, &quantities(&[5])?).await?;
+        store_batch(&lake, 5, &quantities(&[5])?).await?;
+
+        assert_eq!(vec![5; 6], stored_quantities(&lake).await?);
+        assert_eq!(6, snapshot_count(&lake).await?);
 
         Ok(())
     }
