@@ -6174,6 +6174,7 @@ dependencies = [
  "rama",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "snap",
  "syn 3.0.9",
  "thiserror 2.0.21",

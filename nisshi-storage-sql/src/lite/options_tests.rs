@@ -23,8 +23,9 @@ use url::Url;
 use uuid::Uuid;
 
 use super::{
-    BUSY_TIMEOUT, BUSY_TIMEOUT_HINT, COMPACTION, COMPACTION_HINT, CommunicationMode,
-    CompactionMode, Engine, LiteOptions, MODE, MODE_HINT, database_file,
+    BATCH_DEDUPE, BATCH_DEDUPE_HINT, BUSY_TIMEOUT, BUSY_TIMEOUT_HINT, COMPACTION, COMPACTION_HINT,
+    CommunicationMode, CompactionMode, Engine, LiteOptions, MODE, MODE_HINT, SYNCHRONOUS,
+    SYNCHRONOUS_HINT, Synchronous, database_file,
 };
 
 fn parse(query: &str) -> Result<LiteOptions> {
@@ -47,6 +48,8 @@ fn absent_options_take_their_defaults() -> Result<()> {
             busy_timeout: Duration::from_secs(5),
             compaction: CompactionMode::Multi,
             mode: CommunicationMode::Semaphore,
+            batch_dedupe: None,
+            synchronous: Synchronous::Normal,
         },
         parse("vacuum_into=nisshi.vacuum.db")?
     );
@@ -60,8 +63,12 @@ fn valid_options_are_read() -> Result<()> {
             busy_timeout: Duration::from_millis(250),
             compaction: CompactionMode::Single,
             mode: CommunicationMode::Direct,
+            batch_dedupe: Some(Duration::from_secs(24 * 3600)),
+            synchronous: Synchronous::Full,
         },
-        parse("busy_timeout=250ms&compaction=single&mode=direct")?
+        parse(
+            "busy_timeout=250ms&compaction=single&mode=direct&batch_dedupe=24h&synchronous=full"
+        )?
     );
     Ok(())
 }
@@ -75,6 +82,9 @@ fn unparsable_values_are_refused_with_the_scheme_option_and_value() {
         (COMPACTION, "none", COMPACTION_HINT),
         (MODE, "Direct", MODE_HINT),
         (MODE, "memory", MODE_HINT),
+        (BATCH_DEDUPE, "a day", BATCH_DEDUPE_HINT),
+        (SYNCHRONOUS, "off", SYNCHRONOUS_HINT),
+        (SYNCHRONOUS, "Full", SYNCHRONOUS_HINT),
     ] {
         assert_matches!(
             parse(&format!("{option}={value}")),
@@ -110,6 +120,8 @@ fn every_example_in_a_hint_parses() {
         (BUSY_TIMEOUT, BUSY_TIMEOUT_HINT),
         (COMPACTION, COMPACTION_HINT),
         (MODE, MODE_HINT),
+        (BATCH_DEDUPE, BATCH_DEDUPE_HINT),
+        (SYNCHRONOUS, SYNCHRONOUS_HINT),
     ] {
         let examples = examples(hint);
         assert!(examples.len() > 1, "{hint}");
@@ -167,6 +179,47 @@ async fn bad_option_stops_startup_before_the_database_file_is_created() -> Resul
 
     build(&good).await?;
     assert!(file.0.exists(), "{} was not created", file.0.display());
+
+    Ok(())
+}
+
+/// The factory that the broker starts the engine through accepts every option that the engine
+/// reads, and refuses one that it does not know.
+#[tokio::test]
+async fn the_factory_accepts_every_option_the_engine_reads() -> Result<()> {
+    use nisshi_storage::{StorageFactory as _, StorageFactoryConfiguration};
+    use tokio_util::sync::CancellationToken;
+
+    let name = format!("factory-options-{}.db", Uuid::now_v7());
+    let configuration = |query: &str| -> Result<StorageFactoryConfiguration> {
+        Ok(StorageFactoryConfiguration {
+            node_id: 111,
+            cluster: String::from("nisshi"),
+            advertised_listener: Url::parse("tcp://127.0.0.1:9092")?,
+            storage: Url::parse(&format!("sqlite://{name}?{query}"))?,
+            schema_registry: None,
+            lake_house: None,
+            cancellation: CancellationToken::new(),
+        })
+    };
+    let file = DatabaseFile(database_file::path(
+        env::current_dir()?,
+        &configuration("")?.storage,
+    ));
+
+    _ = super::factory::LiteFactory
+        .build(configuration(
+            "busy_timeout=1s&compaction=single&mode=direct&batch_dedupe=24h&synchronous=full",
+        )?)
+        .await?;
+    assert!(file.0.exists());
+
+    assert!(
+        super::factory::LiteFactory
+            .build(configuration("batch_dedup=24h")?)
+            .await
+            .is_err()
+    );
 
     Ok(())
 }

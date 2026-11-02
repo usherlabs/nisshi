@@ -21,7 +21,7 @@ use nisshi_storage::{
 };
 use regex::Regex;
 
-use super::{BUSY_TIMEOUT, COMPACTION, Engine, MODE};
+use super::{BATCH_DEDUPE, BUSY_TIMEOUT, COMPACTION, Engine, MODE, SYNCHRONOUS};
 
 #[derive(Clone, Copy, Debug)]
 pub struct LiteFactory;
@@ -47,7 +47,14 @@ impl StorageFactory for LiteFactory {
     async fn build(&self, configuration: StorageFactoryConfiguration) -> Result<ArcDynStorage> {
         reject_unrecognized_options(
             &configuration.storage,
-            &["vacuum_into", BUSY_TIMEOUT, COMPACTION, MODE],
+            &[
+                "vacuum_into",
+                BATCH_DEDUPE,
+                BUSY_TIMEOUT,
+                COMPACTION,
+                MODE,
+                SYNCHRONOUS,
+            ],
         )?;
 
         Engine::builder()

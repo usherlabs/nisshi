@@ -72,6 +72,22 @@ pub(crate) static SQL: LazyLock<Cache> = LazyLock::new(|| {
             include_sql!("sql/maintain-vacuum.sql"),
         ),
         (
+            "batch_identity_delete_by_topic.sql",
+            include_sql!("sql/batch_identity_delete_by_topic.sql"),
+        ),
+        (
+            "batch_identity_insert.sql",
+            include_sql!("sql/batch_identity_insert.sql"),
+        ),
+        (
+            "batch_identity_prune.sql",
+            include_sql!("sql/batch_identity_prune.sql"),
+        ),
+        (
+            "batch_identity_select.sql",
+            include_sql!("sql/batch_identity_select.sql"),
+        ),
+        (
             "consumer_group_delete.sql",
             include_sql!("sql/consumer_group_delete.sql"),
         ),

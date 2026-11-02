@@ -251,12 +251,16 @@ pub(crate) struct Delegate {
 
     maintenance: Arc<Semaphore>,
     compaction: CompactionMode,
+
+    /// How long a stored batch's identity is remembered; `None` when the engine does not look.
+    batch_dedupe: Option<Duration>,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct ConnectionManager {
     db: Arc<Mutex<Database>>,
     busy_timeout: Duration,
+    synchronous: Synchronous,
 }
 
 pub(crate) struct PoolConnection {
@@ -282,9 +286,9 @@ impl PoolConnection {
         Ok(())
     }
 
-    async fn synchronous(connection: &Connection) -> Result<()> {
+    async fn synchronous(connection: &Connection, synchronous: Synchronous) -> Result<()> {
         _ = connection
-            .execute("PRAGMA synchronous = normal", ())
+            .execute(synchronous.pragma(), ())
             .await
             .inspect(|rows| debug!(rows))?;
 
@@ -325,17 +329,17 @@ impl PoolConnection {
             .and(Ok(()))
     }
 
-    async fn init(connection: &Connection) -> Result<()> {
+    async fn init(connection: &Connection, synchronous: Synchronous) -> Result<()> {
         Self::journal_mode(connection).await?;
-        Self::synchronous(connection).await?;
+        Self::synchronous(connection, synchronous).await?;
         Self::wal_autocheckpoint(connection).await?;
         Self::journal_size_limit(connection).await?;
         Self::foreign_keys(connection).await?;
         Ok(())
     }
 
-    async fn new(connection: Connection) -> Result<Self> {
-        Self::init(&connection).await?;
+    async fn new(connection: Connection, synchronous: Synchronous) -> Result<Self> {
+        Self::init(&connection, synchronous).await?;
 
         Ok(Self { connection })
     }
@@ -552,7 +556,7 @@ impl managed::Manager for ConnectionManager {
 
         connection.busy_timeout(self.busy_timeout)?;
 
-        PoolConnection::new(connection)
+        PoolConnection::new(connection, self.synchronous)
             .await
             .inspect(|_| CONNECT_DURATION.record(elapsed_millis(start), &[]))
     }
@@ -884,6 +888,49 @@ impl Delegate {
             .inspect_err(|err| debug!(transaction_id, ?topition, deflated.producer_id, ?err))
     }
 
+    /// Records the batch of an idempotent producer with the offset it was stored at, and forgets the
+    /// producer's batches beyond the last five.
+    async fn remember_producer_batch(
+        &self,
+        topition: &Topition,
+        deflated: &deflated::Batch,
+        base_offset: i64,
+        connection: &PoolConnection,
+    ) -> Result<()> {
+        _ = connection
+            .execute(
+                "producer_batch_insert.sql",
+                (
+                    self.cluster.as_str(),
+                    topition.topic(),
+                    topition.partition(),
+                    deflated.producer_id,
+                    deflated.producer_epoch,
+                    deflated.base_sequence,
+                    deflated.last_offset_delta + 1,
+                    base_offset,
+                ),
+            )
+            .await
+            .inspect_err(|err| error!(?err))?;
+
+        _ = connection
+            .execute(
+                "producer_batch_prune.sql",
+                (
+                    self.cluster.as_str(),
+                    topition.topic(),
+                    topition.partition(),
+                    deflated.producer_id,
+                    deflated.producer_epoch,
+                ),
+            )
+            .await
+            .inspect_err(|err| error!(?err))?;
+
+        Ok(())
+    }
+
     #[instrument(skip_all)]
     async fn produce_in_tx(
         &self,
@@ -947,18 +994,69 @@ impl Delegate {
 
         debug!(?low, ?high);
 
-        if idempotent {
-            _ = connection
-                .execute(
-                    "producer_batch_insert.sql",
+        // A batch that this engine stored in the window, sent again as another request or by
+        // another producer, is answered with the offset it was stored at, and stored again by
+        // nothing. A transaction's batch is not looked at: it is not visible before its end.
+        let identity = match self.batch_dedupe {
+            Some(window)
+                if transaction_id.is_none()
+                    && !deflated.is_transactional()
+                    && !deflated.is_control() =>
+            {
+                inflated
+                    .key_identity(topic, partition)
+                    .map(|digest| (digest, window))
+            }
+            _ => None,
+        };
+
+        if let Some((digest, window)) = &identity {
+            let window = format!("-{} seconds", window.as_secs());
+
+            let stored = connection
+                .query_opt(
+                    "batch_identity_select.sql",
                     (
                         self.cluster.as_str(),
                         topic,
                         partition,
-                        deflated.producer_id,
-                        deflated.producer_epoch,
-                        deflated.base_sequence,
-                        deflated.last_offset_delta + 1,
+                        digest.as_str(),
+                        window.as_str(),
+                    ),
+                )
+                .await
+                .inspect_err(|err| error!(?err))?
+                .map(|row| row.get::<i64>(0))
+                .transpose()?;
+
+            if let Some(base_offset) = stored {
+                warn!(
+                    ?topition,
+                    deflated.producer_id,
+                    deflated.producer_epoch,
+                    deflated.base_sequence,
+                    base_offset,
+                    "answered a batch with the keys and values of a batch that the broker stored before, with its stored offset"
+                );
+                // The producer counts the batch as delivered, so its sequence has advanced (above) and its
+                // resend is answered from here on like the batch it repeats.
+                if idempotent {
+                    self.remember_producer_batch(topition, &deflated, base_offset, connection)
+                        .await?;
+                }
+
+                return Ok(base_offset);
+            }
+
+            _ = connection
+                .execute(
+                    "batch_identity_insert.sql",
+                    (
+                        self.cluster.as_str(),
+                        topic,
+                        partition,
+                        digest.as_str(),
+                        i64::from(deflated.last_offset_delta) + 1,
                         high.unwrap_or_default(),
                     ),
                 )
@@ -967,17 +1065,16 @@ impl Delegate {
 
             _ = connection
                 .execute(
-                    "producer_batch_prune.sql",
-                    (
-                        self.cluster.as_str(),
-                        topic,
-                        partition,
-                        deflated.producer_id,
-                        deflated.producer_epoch,
-                    ),
+                    "batch_identity_prune.sql",
+                    (self.cluster.as_str(), topic, partition, window.as_str()),
                 )
                 .await
                 .inspect_err(|err| error!(?err))?;
+        }
+
+        if idempotent {
+            self.remember_producer_batch(topition, &deflated, high.unwrap_or_default(), connection)
+                .await?;
         }
 
         // The producer's batch attributes, validated and normalised. Inflating
@@ -1779,15 +1876,19 @@ impl<C, N, L, D> Builder<C, N, L, D> {
 ///
 /// - Version 1 is the schema of the releases before the `producer_batch` table.
 /// - Version 2 adds the `producer_batch` table, which remembers the last batches of each
-///   idempotent producer. [`migrate_schema`] upgrades a version 1 database.
-const SCHEMA_VERSION: i32 = 2;
+///   idempotent producer.
+/// - Version 3 adds the `batch_identity` table, which remembers the keys-and-values identity of
+///   the batches stored in the last `batch_dedupe` window.
+///
+/// [`migrate_schema`] upgrades a database of an earlier version.
+const SCHEMA_VERSION: i32 = 3;
 
 // The build fails here when someone changes `SCHEMA_VERSION`. A new version needs a step in
 // `migrate_schema`, and a new digest in `schema_matches_its_version`. In a file with tables but
 // no recorded version, `ensure_schema` creates only the missing tables, and then records
 // `SCHEMA_VERSION`; that is correct only while the tables of the version before are a subset
 // of the tables of `SCHEMA_VERSION`.
-const _: () = assert!(SCHEMA_VERSION == 2);
+const _: () = assert!(SCHEMA_VERSION == 3);
 
 /// The oldest schema version whose broker can use the schema that [`DDL`] creates. A version 1
 /// broker ignores the `producer_batch` table: it stores batches as before, and a resend that
@@ -1833,6 +1934,10 @@ static DDL: LazyLock<Cache> = LazyLock::new(|| {
         (
             "040-producer-detail.sql",
             include_sql!("ddl/040-producer-detail.sql"),
+        ),
+        (
+            "040-batch-identity.sql",
+            include_sql!("ddl/040-batch-identity.sql"),
         ),
         (
             "040-producer-batch.sql",
@@ -1964,6 +2069,11 @@ async fn migrate_schema(tx: &Transaction, from: i32) -> Result<()> {
     match from {
         1 => {
             _ = tx.execute(DDL.get("040-producer-batch.sql")?, ()).await?;
+            _ = tx.execute(DDL.get("040-batch-identity.sql")?, ()).await?;
+        }
+
+        2 => {
+            _ = tx.execute(DDL.get("040-batch-identity.sql")?, ()).await?;
         }
 
         recorded_version => return Err(Error::UnknownSchema { recorded_version }),
@@ -2628,9 +2738,17 @@ impl FromStr for CommunicationMode {
     }
 }
 
+const BATCH_DEDUPE: &str = "batch_dedupe";
 const BUSY_TIMEOUT: &str = "busy_timeout";
 const COMPACTION: &str = "compaction";
 const MODE: &str = "mode";
+const SYNCHRONOUS: &str = "synchronous";
+
+/// What `batch_dedupe` takes. Every example here must parse (see the tests).
+const BATCH_DEDUPE_HINT: &str = "a duration, such as 24h or 90m";
+
+/// What `synchronous` takes. Every value here must parse (see the tests).
+const SYNCHRONOUS_HINT: &str = "normal or full";
 
 /// What `busy_timeout` takes. Every example here must parse (see the tests).
 const BUSY_TIMEOUT_HINT: &str = "a duration, such as 5s or 500ms";
@@ -2648,6 +2766,44 @@ struct LiteOptions {
     busy_timeout: Duration,
     compaction: CompactionMode,
     mode: CommunicationMode,
+
+    /// How long the engine remembers the identity of a stored batch (topic, partition, keys and
+    /// values), to answer a batch that is sent again with the offset it was stored at. `None`
+    /// remembers nothing.
+    batch_dedupe: Option<Duration>,
+
+    synchronous: Synchronous,
+}
+
+/// SQLite's `PRAGMA synchronous` for the engine's connections. With the write-ahead log,
+/// `normal` does not sync the log at a commit, so a power loss can undo the latest commits that
+/// were acknowledged; `full` syncs at each commit.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Synchronous {
+    #[default]
+    Normal,
+    Full,
+}
+
+impl Synchronous {
+    fn pragma(self) -> &'static str {
+        match self {
+            Self::Normal => "PRAGMA synchronous = normal",
+            Self::Full => "PRAGMA synchronous = full",
+        }
+    }
+}
+
+impl FromStr for Synchronous {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "normal" => Ok(Self::Normal),
+            "full" => Ok(Self::Full),
+            otherwise => Err(Error::Message(otherwise.to_owned())),
+        }
+    }
 }
 
 impl Default for LiteOptions {
@@ -2656,6 +2812,8 @@ impl Default for LiteOptions {
             busy_timeout: Duration::from_secs(5),
             compaction: CompactionMode::default(),
             mode: CommunicationMode::default(),
+            batch_dedupe: None,
+            synchronous: Synchronous::default(),
         }
     }
 }
@@ -2691,6 +2849,23 @@ impl LiteOptions {
                 CommunicationMode::from_str(value).ok()
             })?
             .unwrap_or(defaults.mode),
+
+            batch_dedupe: parse_storage_option(
+                storage,
+                BATCH_DEDUPE,
+                BATCH_DEDUPE_HINT,
+                |value| {
+                    human_units::Duration::from_str(value)
+                        .ok()
+                        .map(|duration| duration.0)
+                },
+            )?
+            .or(defaults.batch_dedupe),
+
+            synchronous: parse_storage_option(storage, SYNCHRONOUS, SYNCHRONOUS_HINT, |value| {
+                Synchronous::from_str(value).ok()
+            })?
+            .unwrap_or(defaults.synchronous),
         })
     }
 }
@@ -2705,6 +2880,8 @@ impl Builder<String, i32, Url, Url> {
             busy_timeout,
             compaction,
             mode,
+            batch_dedupe,
+            synchronous,
         } = LiteOptions::parse(&self.storage)?;
 
         let path = env::current_dir()
@@ -2746,6 +2923,7 @@ impl Builder<String, i32, Url, Url> {
                         pool: Pool::builder(ConnectionManager {
                             db: Arc::new(Mutex::new(db)),
                             busy_timeout,
+                            synchronous,
                         })
                         .build()?,
                         schemas: self.schemas,
@@ -2753,6 +2931,7 @@ impl Builder<String, i32, Url, Url> {
                         vacuum_into,
                         maintenance: Arc::new(Semaphore::new(1)),
                         compaction,
+                        batch_dedupe,
                     };
 
                     server.spawn(async move {
@@ -2800,6 +2979,7 @@ impl Builder<String, i32, Url, Url> {
                 pool: Pool::builder(ConnectionManager {
                     db: Arc::new(Mutex::new(db)),
                     busy_timeout,
+                    synchronous,
                 })
                 .build()?,
                 schemas: self.schemas,
@@ -2807,6 +2987,7 @@ impl Builder<String, i32, Url, Url> {
                 vacuum_into,
                 maintenance: Arc::new(Semaphore::new(1)),
                 compaction,
+                batch_dedupe,
             }) as Box<dyn Storage>)),
 
             CommunicationMode::Semaphore => Ok(Arc::new(Box::new(SemaphoreProxy::new(Delegate {
@@ -2816,6 +2997,7 @@ impl Builder<String, i32, Url, Url> {
                 pool: Pool::builder(ConnectionManager {
                     db: Arc::new(Mutex::new(db)),
                     busy_timeout,
+                    synchronous,
                 })
                 .build()?,
                 schemas: self.schemas,
@@ -2823,6 +3005,7 @@ impl Builder<String, i32, Url, Url> {
                 vacuum_into,
                 maintenance: Arc::new(Semaphore::new(1)),
                 compaction,
+                batch_dedupe,
             })) as Box<dyn Storage>)),
         }
     }
@@ -3143,6 +3326,7 @@ impl Storage for Delegate {
             "txn_offset_commit_tp_delete_by_topic.sql",
             "txn_produce_offset_delete_by_topic.sql",
             "txn_topition_delete_by_topic.sql",
+            "batch_identity_delete_by_topic.sql",
             "producer_batch_delete_by_topic.sql",
             "producer_detail_delete_by_topic.sql",
             "topition_delete_by_topic.sql",
@@ -6919,6 +7103,7 @@ mod tests {
         let pool = Pool::builder(ConnectionManager {
             db: Arc::new(Mutex::new(db)),
             busy_timeout: Duration::from_millis(100),
+            synchronous: Synchronous::default(),
         })
         .build()?;
 
@@ -6955,8 +7140,8 @@ mod tests {
         assert_eq!(
             (SCHEMA_VERSION, digest.as_str()),
             (
-                2,
-                "e7947b090777272ebdf28d2d5e7a1bbd7cc3e3316b868e02862f66093077c9a1"
+                3,
+                "44f826c15f8e0ab23203c87372a6c0a491236ca59a2c384c5ce3ae2c0702c460"
             )
         );
         Ok(())
@@ -7059,10 +7244,11 @@ mod tests {
             .ok_or_else(|| Error::Message(String::from("no row")))
     }
 
-    /// Makes `db` look as if a release of schema version 1 set it up: no `producer_batch`
-    /// table, and version 1 recorded.
+    /// Makes `db` look as if a release of schema version 1 set it up: no `producer_batch` and
+    /// no `batch_identity` table, and version 1 recorded.
     async fn downgrade_to_version_1(db: &Database) -> Result<()> {
         let connection = db.connect()?;
+        _ = connection.execute("drop table batch_identity", ()).await?;
         _ = connection.execute("drop table producer_batch", ()).await?;
         _ = connection
             .execute("update nisshi_schema_version set version = 1", ())
@@ -7070,11 +7256,74 @@ mod tests {
         Ok(())
     }
 
-    /// A version 1 file is migrated to version 2 once: it gets the `producer_batch` table, the
-    /// version is recorded, and the rows it had are still there. A second start leaves it as
-    /// it is.
+    /// Makes `db` look as if a release of schema version 2 set it up: no `batch_identity` table.
+    async fn downgrade_to_version_2(db: &Database) -> Result<()> {
+        let connection = db.connect()?;
+        _ = connection.execute("drop table batch_identity", ()).await?;
+        _ = connection
+            .execute("update nisshi_schema_version set version = 2", ())
+            .await?;
+        Ok(())
+    }
+
+    /// A version 2 file is migrated to version 3 once: it gets the `batch_identity` table, keeps
+    /// the `producer_batch` rows and everything else it had, and a second start leaves it alone.
     #[tokio::test]
-    async fn ensure_schema_migrates_version_1_to_version_2_once_and_keeps_the_data() -> Result<()> {
+    async fn ensure_schema_migrates_version_2_to_version_3_once_and_keeps_the_data() -> Result<()> {
+        let directory = tempdir()?;
+        let db = libsql::Builder::new_local(directory.path().join("nisshi.db"))
+            .build()
+            .await?;
+        ensure_schema(&db, Duration::from_secs(5)).await?;
+        _ = db
+            .connect()?
+            .execute("insert into cluster (name) values ('before')", ())
+            .await?;
+        _ = db
+            .connect()?
+            .execute(
+                "insert into producer_batch (base_sequence, record_count, base_offset) values (4, 2, 9)",
+                (),
+            )
+            .await?;
+        downgrade_to_version_2(&db).await?;
+
+        ensure_schema(&db, Duration::from_secs(5)).await?;
+
+        assert_eq!(recorded_version(&db).await?, Some(3));
+        assert_eq!(
+            1,
+            count(&db, "select count(*) from cluster where name = 'before'").await?
+        );
+        assert_eq!(
+            1,
+            count(
+                &db,
+                "select count(*) from producer_batch where base_offset = 9"
+            )
+            .await?
+        );
+        assert_eq!(0, count(&db, "select count(*) from batch_identity").await?);
+
+        _ = db
+            .connect()?
+            .execute(
+                "insert into batch_identity (digest, record_count, base_offset) values ('d', 1, 0)",
+                (),
+            )
+            .await?;
+        ensure_schema(&db, Duration::from_secs(5)).await?;
+        assert_eq!(recorded_version(&db).await?, Some(3));
+        assert_eq!(1, count(&db, "select count(*) from batch_identity").await?);
+
+        Ok(())
+    }
+
+    /// A version 1 file is migrated to the current version once: it gets the `producer_batch` and
+    /// `batch_identity` tables, the version is recorded, and the rows it had are still there. A
+    /// second start leaves it as it is.
+    #[tokio::test]
+    async fn ensure_schema_migrates_version_1_once_and_keeps_the_data() -> Result<()> {
         let directory = tempdir()?;
         let db = libsql::Builder::new_local(directory.path().join("nisshi.db"))
             .build()
@@ -7089,12 +7338,13 @@ mod tests {
 
         ensure_schema(&db, Duration::from_secs(5)).await?;
 
-        assert_eq!(recorded_version(&db).await?, Some(2));
+        assert_eq!(recorded_version(&db).await?, Some(SCHEMA_VERSION));
         assert_eq!(
             1,
             count(&db, "select count(*) from cluster where name = 'before'").await?
         );
         assert_eq!(0, count(&db, "select count(*) from producer_batch").await?);
+        assert_eq!(0, count(&db, "select count(*) from batch_identity").await?);
 
         // a row of the new table survives the next start: the migration does not run again
         _ = db
@@ -7107,7 +7357,7 @@ mod tests {
 
         ensure_schema(&db, Duration::from_secs(5)).await?;
 
-        assert_eq!(recorded_version(&db).await?, Some(2));
+        assert_eq!(recorded_version(&db).await?, Some(SCHEMA_VERSION));
         assert_eq!(1, count(&db, "select count(*) from producer_batch").await?);
 
         Ok(())
@@ -7139,7 +7389,7 @@ mod tests {
             0,
             count(
                 &db,
-                "select count(*) from sqlite_schema where type = 'table' and name = 'producer_batch'"
+                "select count(*) from sqlite_schema where type = 'table' and name in ('producer_batch', 'batch_identity')"
             )
             .await?
         );
@@ -7152,7 +7402,7 @@ mod tests {
     async fn ensure_schema_refuses_an_unknown_version_and_leaves_the_file_alone() -> Result<()> {
         for (version, expected) in [
             (0, "UnknownSchema"),
-            (3, "NewerSchema"),
+            (4, "NewerSchema"),
             (99, "NewerSchema"),
         ] {
             let directory = tempdir()?;
@@ -7262,7 +7512,7 @@ mod tests {
         _ = db
             .connect()?
             .execute(
-                "update nisshi_schema_version set version = 3, oldest_compatible_version = 3",
+                "update nisshi_schema_version set version = 4, oldest_compatible_version = 4",
                 (),
             )
             .await?;
@@ -7296,13 +7546,22 @@ mod tests {
     /// Returns an engine on `db_file` with a registered broker, and one topic with one
     /// partition.
     async fn engine_with_topic(db_file: &str) -> Result<(ArcDynStorage, Topition)> {
+        engine_with_topic_and_options(db_file, "").await
+    }
+
+    /// As [`engine_with_topic`], with the storage URL options in `query`, such as
+    /// `batch_dedupe=24h`.
+    async fn engine_with_topic_and_options(
+        db_file: &str,
+        query: &str,
+    ) -> Result<(ArcDynStorage, Topition)> {
         let cluster = "nisshi";
         let node = 12321;
 
         let engine = Engine::builder()
             .advertised_listener(Url::parse("tcp://127.0.0.1:9092")?)
             .cluster(cluster.to_owned())
-            .storage(Url::parse(&format!("file:///{db_file}"))?)
+            .storage(Url::parse(&format!("file:///{db_file}?{query}"))?)
             .node(node)
             .build()
             .await?;
@@ -7453,6 +7712,305 @@ mod tests {
                 .produce(None, &topition, idempotent_batch_at(&producer, 5, 1)?)
                 .await?
         );
+
+        Ok(())
+    }
+
+    /// A batch whose records are keyed as the collectors key a send, `<send id>:<position>`, from
+    /// an idempotent producer.
+    fn keyed_batch_at(
+        producer: &ProducerIdResponse,
+        sequence: i32,
+        send_id: &str,
+        values: &[&'static [u8]],
+        base_timestamp: i64,
+    ) -> Result<deflated::Batch> {
+        let mut builder = inflated::Batch::builder()
+            .producer_id(producer.id)
+            .producer_epoch(producer.epoch)
+            .base_sequence(sequence)
+            .base_timestamp(base_timestamp)
+            .last_offset_delta(i32::try_from(values.len())? - 1);
+
+        for (position, value) in values.iter().enumerate() {
+            builder = builder.record(
+                Record::builder()
+                    .offset_delta(i32::try_from(position)?)
+                    .key(Some(Bytes::from(format!("\"{send_id}:{position}\""))))
+                    .value(Some(Bytes::from_static(value))),
+            );
+        }
+
+        builder
+            .build()
+            .and_then(TryInto::try_into)
+            .map_err(Into::into)
+    }
+
+    async fn stored_records(db_file: &str) -> Result<i64> {
+        let rows = libsql::Builder::new_local(db_file)
+            .build()
+            .await?
+            .connect()?
+            .query("select count(*) from record", ())
+            .await?
+            .next()
+            .await?
+            .map(|row| row.get::<i64>(0))
+            .transpose()?;
+
+        Ok(rows.unwrap_or_default())
+    }
+
+    /// A send that the engine stored comes again as a new request of its producer (new sequence
+    /// numbers, other timestamps), as a request of a producer that started after a restart, and as
+    /// the request that the engine already answered. Each is answered with the offset of the
+    /// first copy, nothing is stored again, and the producers' sequences go on.
+    #[tokio::test]
+    async fn a_send_again_by_a_new_request_or_a_new_producer_is_stored_once() -> Result<()> {
+        let _guard = init_tracing()?;
+        let db_file = "batch-dedupe-resend-test.db";
+        let _db_file_guard = DbFileGuard::new(db_file);
+        let (engine, topition) = engine_with_topic_and_options(db_file, "batch_dedupe=24h").await?;
+        let values = [&b"a"[..], &b"b"[..], &b"c"[..]];
+
+        let first = engine.init_producer(None, 0, Some(-1), Some(-1)).await?;
+        assert_eq!(
+            0,
+            engine
+                .produce(
+                    None,
+                    &topition,
+                    keyed_batch_at(&first, 0, "send-a", &values, 1_000)?
+                )
+                .await?
+        );
+
+        // a new request of the same producer: the next sequence
+        assert_eq!(
+            0,
+            engine
+                .produce(
+                    None,
+                    &topition,
+                    keyed_batch_at(&first, 3, "send-a", &values, 5_000)?
+                )
+                .await?
+        );
+        // the engine answered that request already, and the client asks again
+        assert_eq!(
+            0,
+            engine
+                .produce(
+                    None,
+                    &topition,
+                    keyed_batch_at(&first, 3, "send-a", &values, 6_000)?
+                )
+                .await?
+        );
+        // the producer's sequence went on over the batch that was not stored
+        assert_eq!(
+            3,
+            engine
+                .produce(
+                    None,
+                    &topition,
+                    keyed_batch_at(&first, 6, "send-b", &values[..1], 7_000)?
+                )
+                .await?
+        );
+
+        // a producer that started after a restart
+        let second = engine.init_producer(None, 0, Some(-1), Some(-1)).await?;
+        assert_ne!(first.id, second.id);
+        assert_eq!(
+            0,
+            engine
+                .produce(
+                    None,
+                    &topition,
+                    keyed_batch_at(&second, 0, "send-a", &values, 9_000)?
+                )
+                .await?
+        );
+        assert_eq!(
+            4,
+            engine
+                .produce(
+                    None,
+                    &topition,
+                    keyed_batch_at(&second, 3, "send-c", &values[..2], 9_500)?
+                )
+                .await?
+        );
+
+        assert_eq!(6, stored_records(db_file).await?);
+
+        Ok(())
+    }
+
+    /// Our keys carry the id of a send: the same values under the keys of another send, or in
+    /// another partition's topic, are another batch. A batch with a record without a key is
+    /// never recognised.
+    #[tokio::test]
+    async fn the_same_values_under_other_keys_or_without_keys_are_stored() -> Result<()> {
+        let _guard = init_tracing()?;
+        let db_file = "batch-dedupe-keys-test.db";
+        let _db_file_guard = DbFileGuard::new(db_file);
+        let (engine, topition) = engine_with_topic_and_options(db_file, "batch_dedupe=24h").await?;
+        let values = [&b"a"[..], &b"b"[..]];
+
+        let producer = engine.init_producer(None, 0, Some(-1), Some(-1)).await?;
+        assert_eq!(
+            0,
+            engine
+                .produce(
+                    None,
+                    &topition,
+                    keyed_batch_at(&producer, 0, "send-a", &values, 1_000)?
+                )
+                .await?
+        );
+        assert_eq!(
+            2,
+            engine
+                .produce(
+                    None,
+                    &topition,
+                    keyed_batch_at(&producer, 2, "send-b", &values, 1_000)?
+                )
+                .await?
+        );
+        // without keys: twice
+        assert_eq!(
+            4,
+            engine
+                .produce(None, &topition, idempotent_batch_at(&producer, 4, 2)?)
+                .await?
+        );
+        assert_eq!(
+            6,
+            engine
+                .produce(None, &topition, idempotent_batch_at(&producer, 6, 2)?)
+                .await?
+        );
+
+        assert_eq!(8, stored_records(db_file).await?);
+
+        Ok(())
+    }
+
+    /// The identity is persisted: a send that the engine stored before a restart is recognised
+    /// after it. Without the option the engine remembers nothing, as before.
+    #[tokio::test]
+    async fn the_identity_survives_a_restart_and_is_off_without_the_option() -> Result<()> {
+        let _guard = init_tracing()?;
+        let values = [&b"a"[..], &b"b"[..]];
+
+        for (db_file, query, stored) in [
+            ("batch-dedupe-restart-on-test.db", "batch_dedupe=1h", 2),
+            ("batch-dedupe-restart-off-test.db", "", 4),
+        ] {
+            let _db_file_guard = DbFileGuard::new(db_file);
+            let (engine, topition) = engine_with_topic_and_options(db_file, query).await?;
+            let first = engine.init_producer(None, 0, Some(-1), Some(-1)).await?;
+            assert_eq!(
+                0,
+                engine
+                    .produce(
+                        None,
+                        &topition,
+                        keyed_batch_at(&first, 0, "send-a", &values, 1_000)?
+                    )
+                    .await?
+            );
+            drop(engine);
+
+            let restarted = Engine::builder()
+                .advertised_listener(Url::parse("tcp://127.0.0.1:9092")?)
+                .cluster("nisshi".to_owned())
+                .storage(Url::parse(&format!("file:///{db_file}?{query}"))?)
+                .node(12321)
+                .build()
+                .await?;
+            let second = restarted.init_producer(None, 0, Some(-1), Some(-1)).await?;
+            let offset = restarted
+                .produce(
+                    None,
+                    &topition,
+                    keyed_batch_at(&second, 0, "send-a", &values, 9_000)?,
+                )
+                .await?;
+
+            assert_eq!(if stored == 2 { 0 } else { 2 }, offset, "{query}");
+            assert_eq!(stored, stored_records(db_file).await?, "{query}");
+        }
+
+        Ok(())
+    }
+
+    /// A send older than the window is forgotten: a copy of it is a new batch, and its old
+    /// identity is replaced, not kept beside it.
+    #[tokio::test]
+    async fn an_identity_older_than_the_window_is_forgotten() -> Result<()> {
+        let _guard = init_tracing()?;
+        let db_file = "batch-dedupe-window-test.db";
+        let _db_file_guard = DbFileGuard::new(db_file);
+        let (engine, topition) = engine_with_topic_and_options(db_file, "batch_dedupe=24h").await?;
+        let values = [&b"a"[..], &b"b"[..]];
+
+        let producer = engine.init_producer(None, 0, Some(-1), Some(-1)).await?;
+        assert_eq!(
+            0,
+            engine
+                .produce(
+                    None,
+                    &topition,
+                    keyed_batch_at(&producer, 0, "send-a", &values, 1_000)?
+                )
+                .await?
+        );
+        assert_eq!(
+            0,
+            engine
+                .produce(
+                    None,
+                    &topition,
+                    keyed_batch_at(&producer, 2, "send-a", &values, 2_000)?
+                )
+                .await?
+        );
+
+        execute_on(
+            db_file,
+            "update batch_identity set created_at = datetime('now', '-25 hours')",
+            (),
+        )
+        .await?;
+
+        assert_eq!(
+            2,
+            engine
+                .produce(
+                    None,
+                    &topition,
+                    keyed_batch_at(&producer, 4, "send-a", &values, 3_000)?
+                )
+                .await?
+        );
+        assert_eq!(4, stored_records(db_file).await?);
+
+        let rows = libsql::Builder::new_local(db_file)
+            .build()
+            .await?
+            .connect()?
+            .query("select count(*) from batch_identity", ())
+            .await?
+            .next()
+            .await?
+            .map(|row| row.get::<i64>(0))
+            .transpose()?;
+        assert_eq!(Some(1), rows);
 
         Ok(())
     }
