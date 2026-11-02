@@ -29,7 +29,7 @@ use async_trait::async_trait;
 use iceberg::arrow::{arrow_schema_to_schema_auto_assign_ids, schema_to_arrow_schema};
 use iceberg::memory::MemoryCatalogBuilder;
 use iceberg::{
-    Catalog, CatalogBuilder, NamespaceIdent, TableCreation, TableIdent,
+    Catalog, CatalogBuilder, NamespaceIdent, TableCommit, TableCreation, TableIdent,
     io::{
         S3_ACCESS_KEY_ID, S3_ENDPOINT, S3_PATH_STYLE_ACCESS, S3_REGION, S3_SECRET_ACCESS_KEY,
         S3_SESSION_TOKEN,
@@ -512,6 +512,114 @@ fn has_batch(table: &Table, batch_id: &str) -> bool {
     })
 }
 
+/// A catalog that refuses to load a table that holds a batch already.
+///
+/// The library retries a commit that the catalog answers with a conflict: it loads the table
+/// again, through the catalog it was given, and applies the append again. If the catalog had
+/// applied the first attempt, the retry would add the batch a second time. This catalog sees the
+/// batch in the table that the retry loads and fails instead, with an error that the library
+/// does not retry; [`Iceberg::settle_failed_commit`] then finds the batch in the table and the
+/// store succeeds. Every other call goes to the catalog unchanged.
+#[derive(Debug)]
+struct RefuseStoredBatch {
+    catalog: Arc<dyn Catalog>,
+    batch_id: String,
+}
+
+#[async_trait]
+impl Catalog for RefuseStoredBatch {
+    async fn list_namespaces(
+        &self,
+        parent: Option<&NamespaceIdent>,
+    ) -> iceberg::Result<Vec<NamespaceIdent>> {
+        self.catalog.list_namespaces(parent).await
+    }
+
+    async fn create_namespace(
+        &self,
+        namespace: &NamespaceIdent,
+        properties: HashMap<String, String>,
+    ) -> iceberg::Result<iceberg::Namespace> {
+        self.catalog.create_namespace(namespace, properties).await
+    }
+
+    async fn get_namespace(
+        &self,
+        namespace: &NamespaceIdent,
+    ) -> iceberg::Result<iceberg::Namespace> {
+        self.catalog.get_namespace(namespace).await
+    }
+
+    async fn namespace_exists(&self, namespace: &NamespaceIdent) -> iceberg::Result<bool> {
+        self.catalog.namespace_exists(namespace).await
+    }
+
+    async fn update_namespace(
+        &self,
+        namespace: &NamespaceIdent,
+        properties: HashMap<String, String>,
+    ) -> iceberg::Result<()> {
+        self.catalog.update_namespace(namespace, properties).await
+    }
+
+    async fn drop_namespace(&self, namespace: &NamespaceIdent) -> iceberg::Result<()> {
+        self.catalog.drop_namespace(namespace).await
+    }
+
+    async fn list_tables(&self, namespace: &NamespaceIdent) -> iceberg::Result<Vec<TableIdent>> {
+        self.catalog.list_tables(namespace).await
+    }
+
+    async fn create_table(
+        &self,
+        namespace: &NamespaceIdent,
+        creation: TableCreation,
+    ) -> iceberg::Result<Table> {
+        self.catalog.create_table(namespace, creation).await
+    }
+
+    async fn load_table(&self, table: &TableIdent) -> iceberg::Result<Table> {
+        let loaded = self.catalog.load_table(table).await?;
+
+        if has_batch(&loaded, &self.batch_id) {
+            return Err(iceberg::Error::new(
+                iceberg::ErrorKind::PreconditionFailed,
+                "the batch is already in the table",
+            ));
+        }
+
+        Ok(loaded)
+    }
+
+    async fn drop_table(&self, table: &TableIdent) -> iceberg::Result<()> {
+        self.catalog.drop_table(table).await
+    }
+
+    async fn purge_table(&self, table: &TableIdent) -> iceberg::Result<()> {
+        self.catalog.purge_table(table).await
+    }
+
+    async fn table_exists(&self, table: &TableIdent) -> iceberg::Result<bool> {
+        self.catalog.table_exists(table).await
+    }
+
+    async fn rename_table(&self, src: &TableIdent, dest: &TableIdent) -> iceberg::Result<()> {
+        self.catalog.rename_table(src, dest).await
+    }
+
+    async fn register_table(
+        &self,
+        table: &TableIdent,
+        metadata_location: String,
+    ) -> iceberg::Result<Table> {
+        self.catalog.register_table(table, metadata_location).await
+    }
+
+    async fn update_table(&self, commit: TableCommit) -> iceberg::Result<Table> {
+        self.catalog.update_table(commit).await
+    }
+}
+
 impl Iceberg {
     /// Caches `table`, unless the cache already holds a later version of it. Stores to
     /// different partitions of a topic commit to the same table concurrently, and their
@@ -650,18 +758,27 @@ impl LakeHouse for Iceberg {
 
         let tx = Transaction::new(&table);
 
-        let tx = tx
+        // The library's check that no new file is referenced already opens every manifest of the
+        // table, so each commit costs a read per earlier commit. A new file name is unique, and
+        // `RefuseStoredBatch` stops a repeat of the batch.
+        let append = tx
             .fast_append()
+            .with_check_duplicate(false)
             .set_commit_uuid(commit_uuid)
             .set_snapshot_properties(HashMap::from([(
                 BATCH_ID_PROPERTY.to_owned(),
                 batch_id.clone(),
             )]))
-            .add_data_files(data_files)
-            .apply(tx)
-            .inspect_err(|err| debug!(?err))?;
+            .add_data_files(data_files);
 
-        match tx.commit(self.catalog.as_ref()).await {
+        let tx = append.apply(tx).inspect_err(|err| debug!(?err))?;
+
+        let catalog = RefuseStoredBatch {
+            catalog: Arc::clone(&self.catalog),
+            batch_id: batch_id.clone(),
+        };
+
+        match tx.commit(&catalog).await {
             Ok(committed) => self.remember_table(committed),
 
             Err(commit_error) => {
@@ -1447,6 +1564,66 @@ mod tests {
         assert_eq!(vec![1, 2, 3, 4], stored_quantities(&lake).await?);
         let paths = data_file_paths(&lake).await?;
         assert_eq!(2, paths.len(), "{paths:?}");
+
+        Ok(())
+    }
+
+    /// The manifests of earlier commits are not opened by a commit: the new snapshot copies the
+    /// manifest list entries and adds one manifest. With the manifests of every earlier commit
+    /// gone from storage, the next commit still succeeds. A commit that checks the new file against
+    /// every manifest, as the library does by default, fails here: its cost grows with each commit.
+    #[tokio::test]
+    async fn a_commit_does_not_read_the_manifests_of_earlier_commits() -> Result<()> {
+        let lake = nested_lake(CatalogWithMissedChecks::new(0, 0).await?).await?;
+
+        for offset in 0..5 {
+            store_batch(&lake, offset, &quantities(&[offset])?).await?;
+        }
+
+        let table = stored_table(&lake).await?;
+        let mut manifests = Vec::new();
+        for snapshot in table.metadata().snapshots() {
+            manifests.extend(
+                table
+                    .manifest_list_reader(snapshot)
+                    .load()
+                    .await?
+                    .entries()
+                    .iter()
+                    .map(|manifest| manifest.manifest_path.clone()),
+            );
+        }
+        manifests.sort_unstable();
+        manifests.dedup();
+        assert_eq!(5, manifests.len(), "{manifests:?}");
+        for manifest in &manifests {
+            table.file_io().delete(manifest).await?;
+        }
+
+        store_batch(&lake, 5, &quantities(&[5])?).await?;
+
+        assert_eq!(6, snapshot_count(&lake).await?);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retry_of_a_commit_the_catalog_applied_does_not_append_the_batch_again() -> Result<()> {
+        // Two lost responses in a row, both after the catalog applied the commit and both
+        // retryable: the library loads the table again and applies the append again each time.
+        let lake = nested_lake(
+            CatalogWithMissedChecks::new(0, 0)
+                .await?
+                .with_failing_updates(2, true, true),
+        )
+        .await?;
+
+        store_batch(&lake, 7, &quantities(&[1, 2])?).await?;
+        store_batch(&lake, 8, &quantities(&[3])?).await?;
+
+        assert_eq!(vec![1, 2, 3], stored_quantities(&lake).await?);
+        assert_eq!(2, snapshot_count(&lake).await?);
+        assert_eq!(2, data_file_paths(&lake).await?.len());
 
         Ok(())
     }
