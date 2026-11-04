@@ -283,6 +283,7 @@ pub(crate) mod lite_policy_compact_compaction;
 pub(crate) mod lite_policy_compact_distinct_k;
 pub(crate) mod lite_policy_compact_max_offset_id;
 pub(crate) mod lite_policy_compact_topitions;
+pub(crate) mod lite_record_rowid_bounds;
 pub(crate) mod maintain_vacuum;
 pub(crate) mod nisshi_schema_version_select;
 pub(crate) mod pg_nisshi_schema_version_exists;
@@ -480,6 +481,7 @@ queries! {
         lite_policy_compact_distinct_k::QUERY = "lite" / "policy_compact_distinct_k.sql",
         lite_policy_compact_max_offset_id::QUERY = "lite" / "policy_compact_max_offset_id.sql",
         lite_policy_compact_topitions::QUERY = "lite" / "policy_compact_topitions.sql",
+        lite_record_rowid_bounds::QUERY = "lite" / "record_rowid_bounds.sql",
         maintain_vacuum::QUERY = "sql" / "maintain-vacuum.sql",
         nisshi_schema_version_select::QUERY = "sql" / "nisshi_schema_version_select.sql",
         pg_nisshi_schema_version_exists::QUERY = "pg" / "nisshi_schema_version_exists.sql",

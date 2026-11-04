@@ -20,7 +20,7 @@ use crate::{
     database_file,
     schema::{RecordedSchema, SchemaAction, schema_action},
     sql::{
-        self, Cache, batch_identity_select, ColumnErrorCount, Query, QueryRow, QueryRowCursor, ROWS_PER_FETCH,
+        self, Cache, batch_identity_select, lite_record_rowid_bounds, ColumnErrorCount, Query, QueryRow, QueryRowCursor, ROWS_PER_FETCH,
         consumer_group_select, default_hash, driver::KafkaTimestamp, driver::sqlite::StoredTime,
         header_fetch, idempotent_epoch_check, idempotent_sequence_check, list_offset,
         producer_batch_select, producer_epoch_current_for_producer, producer_epoch_for_current_txn,
@@ -40,7 +40,7 @@ use bytes::Bytes;
 use deadpool::managed;
 use libsql::{
     Connection, Database, Row, Rows, Statement, Transaction, TransactionBehavior,
-    ffi::SQLITE_CONSTRAINT_UNIQUE,
+    ffi::{SQLITE_BUSY, SQLITE_CONSTRAINT_UNIQUE},
     params::{IntoParams, Params},
 };
 use nisshi_sans_io::topic_config;
@@ -104,7 +104,7 @@ use std::{
     sync::{Arc, LazyLock, Mutex},
     time::{Duration, SystemTime},
 };
-use tokio::{fs::rename, sync::Semaphore, task::JoinSet, time::Instant};
+use tokio::{fs::rename, sync::Semaphore, task::JoinSet, time::Instant, time::sleep};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, instrument, warn};
 use url::Url;
@@ -235,6 +235,12 @@ impl TryFrom<txn_produce_offset_select_overlapping_txn::Row> for Txn {
             status,
         })
     }
+}
+
+/// The write lock was held by another connection for longer than the busy timeout.
+fn is_busy(error: &libsql::Error) -> bool {
+    // The low byte is the primary result code; the rest distinguishes SQLITE_BUSY_RECOVERY and the like.
+    matches!(error, libsql::Error::SqliteFailure(code, _) if code & 0xff == SQLITE_BUSY)
 }
 
 fn is_unique_constraint(error: &libsql::Error) -> bool {
@@ -674,6 +680,14 @@ impl PoolConnection {
 
                 SQL_ERROR.add(1, &self.attributes_for_error(Some(sql), err)[..]);
             })
+    }
+
+    /// As [`Self::execute`], without logging a failure: the caller decides whether it is an error.
+    async fn try_execute<P>(&self, sql: &str, params: P) -> result::Result<usize, libsql::Error>
+    where
+        P: IntoParams,
+    {
+        self.prepared_statement(sql).await?.execute(params).await
     }
 
     #[instrument(skip_all)]
@@ -1852,6 +1866,14 @@ impl Delegate {
         Ok(())
     }
 
+    /// Deletes the records that retention expires, a window of row ids at a time.
+    ///
+    /// One statement over the whole table holds SQLite's write lock for as long as it reads the table,
+    /// and a produce that waits for that lock longer than the busy timeout fails. On a table of
+    /// gigabytes that is not in the page cache, the read alone takes tens of seconds. A window is a
+    /// few tens of milliseconds, and the pause between windows lets a waiting produce take the lock.
+    /// When the lock stays taken for the busy timeout, the sweep stops with nothing wrong: the next
+    /// run starts again from the oldest record.
     #[instrument(skip(self, now), ret)]
     async fn policy_delete(&self, now: SystemTime) -> Result<u64> {
         let start = SystemTime::now();
@@ -1861,23 +1883,69 @@ impl Delegate {
 
         let pc = self.connection().await?;
 
-        let by_age = pc
-            .execute(
-                sql::LITE_POLICY_DELETE,
-                (self.cluster.as_str(), now, retention_ms),
-            )
-            .await?;
+        let Some((low, high)) = pc
+            .query_first(lite_record_rowid_bounds::QUERY, ())
+            .await?
+            .and_then(|lite_record_rowid_bounds::Row { low, high }| low.zip(high))
+        else {
+            return Ok(0);
+        };
 
-        pc.execute(sql::LITE_POLICY_DELETE_BYTES, [self.cluster.as_str()])
-            .await
-            .map(|by_bytes| (by_age + by_bytes) as u64)
-            .map_err(Into::into)
-            .inspect(|_| {
-                DELEGATE_REQUEST_DURATION.record(
-                    elapsed_millis(start),
-                    &[PolicyOperation::Delete.attribute()],
+        let mut deleted = 0;
+        let mut after = low - 1;
+
+        while after < high {
+            let upto = after.saturating_add(RETENTION_WINDOW).min(high);
+
+            match pc
+                .try_execute(
+                    sql::LITE_POLICY_DELETE,
+                    (self.cluster.as_str(), now, retention_ms, after, upto),
                 )
-            })
+                .await
+            {
+                Ok(rows) => deleted += rows as u64,
+
+                Err(err) if is_busy(&err) => {
+                    info!(row_id = after, "retention stopped: the database is locked");
+                    return Ok(deleted);
+                }
+
+                Err(err) => {
+                    error!(?err, sql = sql::LITE_POLICY_DELETE);
+                    return Err(err.into());
+                }
+            }
+
+            after = upto;
+
+            if after < high {
+                sleep(RETENTION_PAUSE).await;
+            }
+        }
+
+        match pc
+            .try_execute(sql::LITE_POLICY_DELETE_BYTES, [self.cluster.as_str()])
+            .await
+        {
+            Ok(rows) => deleted += rows as u64,
+
+            Err(err) if is_busy(&err) => {
+                info!("retention.bytes stopped: the database is locked");
+            }
+
+            Err(err) => {
+                error!(?err, sql = sql::LITE_POLICY_DELETE_BYTES);
+                return Err(err.into());
+            }
+        }
+
+        DELEGATE_REQUEST_DURATION.record(
+            elapsed_millis(start),
+            &[PolicyOperation::Delete.attribute()],
+        );
+
+        Ok(deleted)
     }
 
     async fn topic_with_key<'a>(&self, topic: &'a str) -> Result<(&'a str, Option<&'a str>)> {
@@ -2023,6 +2091,13 @@ impl<C, N, L, D> Builder<C, N, L, D> {
 ///   the batches stored in the last `batch_dedupe` window.
 ///
 /// [`migrate_schema`] upgrades a database of an earlier version.
+/// Row ids of `record` that one statement of the retention sweep reads, and so how long the sweep holds the
+/// write lock at a time: 20,000 rows took 5 ms from the page cache and 60 ms from disk, with 1 KB rows.
+const RETENTION_WINDOW: i64 = 20_000;
+
+/// Time between two windows, in which a produce that waits for the write lock takes it.
+const RETENTION_PAUSE: Duration = Duration::from_millis(50);
+
 const SCHEMA_VERSION: i32 = 3;
 
 // The build fails here when someone changes `SCHEMA_VERSION`. A new version needs a step in
@@ -9048,6 +9123,159 @@ mod tests {
             .map(|row| row.get::<i64>(0))
             .transpose()?;
         assert_eq!(Some(1), rows);
+
+        Ok(())
+    }
+
+    /// Inserts `rows` records of 100 bytes into the topic of `topition`, at the offsets from `first_offset` and with
+    /// the record timestamp `timestamp`, in one statement.
+    async fn insert_backlog(
+        db_file: &str,
+        first_offset: i64,
+        rows: i64,
+        timestamp: i64,
+    ) -> Result<()> {
+        execute_on(
+            db_file,
+            "with recursive n(i) as (select 0 union all select i + 1 from n where i + 1 < ?1) \
+             insert into record (topition, offset_id, attributes, timestamp, v) \
+             select (select min(id) from topition), ?2 + i, 0, ?3, zeroblob(100) from n",
+            (rows, first_offset, timestamp),
+        )
+        .await
+    }
+
+    fn millis_ago(age: Duration) -> Result<i64> {
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
+        Ok(i64::try_from((now - age).as_millis())?)
+    }
+
+    /// The default retention is seven days. Expired records and records that retention keeps alternate in
+    /// blocks that do not line up with the sweep's windows, so a window holds both and a block spans windows.
+    #[tokio::test]
+    async fn retention_deletes_the_expired_records_window_by_window_and_keeps_the_rest()
+    -> Result<()> {
+        let _guard = init_tracing()?;
+        let db_file = "retention-windows-test.db";
+        let _db_file_guard = DbFileGuard::new(db_file);
+        let (engine, _) = engine_with_topic(db_file).await?;
+
+        let old = millis_ago(Duration::from_secs(30 * 86_400))?;
+        let recent = millis_ago(Duration::from_secs(60))?;
+
+        insert_backlog(db_file, 0, 45_000, old).await?;
+        insert_backlog(db_file, 45_000, 10_000, recent).await?;
+        insert_backlog(db_file, 55_000, 5_000, old).await?;
+        insert_backlog(db_file, 60_000, 10_000, recent).await?;
+
+        engine.maintain(SystemTime::now()).await?;
+
+        assert_eq!(20_000, stored_records(db_file).await?);
+        let expired = libsql::Builder::new_local(db_file)
+            .build()
+            .await?
+            .connect()?
+            .query("select count(*) from record where timestamp = ?1", [old])
+            .await?
+            .next()
+            .await?
+            .map(|row| row.get::<i64>(0))
+            .transpose()?;
+        assert_eq!(Some(0), expired);
+
+        Ok(())
+    }
+
+    /// A sweep that cannot get the write lock stops without an error and deletes nothing. The next run, with the
+    /// lock free, deletes what retention expires.
+    #[tokio::test]
+    async fn retention_that_finds_the_database_locked_stops_and_the_next_run_deletes() -> Result<()>
+    {
+        let _guard = init_tracing()?;
+        let db_file = "retention-locked-test.db";
+        let _db_file_guard = DbFileGuard::new(db_file);
+        let (engine, _) = engine_with_topic_and_options(db_file, "busy_timeout=100ms").await?;
+        insert_backlog(
+            db_file,
+            0,
+            30_000,
+            millis_ago(Duration::from_secs(30 * 86_400))?,
+        )
+        .await?;
+
+        let holder = libsql::Builder::new_local(db_file)
+            .build()
+            .await?
+            .connect()?;
+        _ = holder.execute("begin immediate", ()).await?;
+
+        engine.maintain(SystemTime::now()).await?;
+        assert_eq!(30_000, stored_records(db_file).await?);
+
+        _ = holder.execute("rollback", ()).await?;
+
+        engine.maintain(SystemTime::now()).await?;
+        assert_eq!(0, stored_records(db_file).await?);
+
+        Ok(())
+    }
+
+    /// A produce that waits for the write lock longer than the busy timeout fails. The sweep of a backlog
+    /// holds the lock one window at a time, so produces during the sweep wait for a window, not for the table.
+    /// The busy timeout here is far below the time one statement over the whole backlog takes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn produces_during_the_retention_sweep_of_a_large_backlog_do_not_fail() -> Result<()> {
+        let _guard = init_tracing()?;
+        let db_file = "retention-and-produce-test.db";
+        let _db_file_guard = DbFileGuard::new(db_file);
+        let (engine, topition) =
+            engine_with_topic_and_options(db_file, "busy_timeout=150ms").await?;
+        let values = [&b"a"[..], &b"b"[..]];
+        let producer = engine.init_producer(None, 0, Some(-1), Some(-1)).await?;
+
+        insert_backlog(
+            db_file,
+            1_000_000,
+            600_000,
+            millis_ago(Duration::from_secs(30 * 86_400))?,
+        )
+        .await?;
+        assert_eq!(600_000, stored_records(db_file).await?);
+
+        let sweep = {
+            let engine = engine.clone();
+            tokio::spawn(async move { engine.maintain(SystemTime::now()).await })
+        };
+
+        // The sweep is under way, and with one statement over the backlog it holds the lock by now.
+        sleep(Duration::from_millis(100)).await;
+
+        let mut sequence = 0;
+        let mut produced = 0;
+        while !sweep.is_finished() {
+            let batch = keyed_batch_at(
+                &producer,
+                sequence,
+                &format!("send-{sequence}"),
+                &values,
+                millis_ago(Duration::ZERO)?,
+            )?;
+            _ = engine.produce(None, &topition, batch).await?;
+            sequence += 2;
+            produced += 2;
+            sleep(Duration::from_millis(5)).await;
+        }
+        sweep.await??;
+
+        assert!(
+            produced >= 20,
+            "the sweep ended before 10 produces: {produced}"
+        );
+        assert_eq!(
+            produced,
+            stored_records(db_file).await?,
+            "only the produced records remain"
+        );
 
         Ok(())
     }
