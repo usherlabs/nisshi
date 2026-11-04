@@ -29,7 +29,9 @@ use crate::{
 };
 use arrow::{compute::cast, record_batch::RecordBatch};
 use async_trait::async_trait;
-use iceberg::arrow::{arrow_schema_to_schema_auto_assign_ids, schema_to_arrow_schema};
+use iceberg::arrow::{
+    RecordBatchPartitionSplitter, arrow_schema_to_schema_auto_assign_ids, schema_to_arrow_schema,
+};
 use iceberg::memory::MemoryCatalogBuilder;
 use iceberg::{
     Catalog, CatalogBuilder, NamespaceIdent, TableCommit, TableCreation, TableIdent,
@@ -37,7 +39,7 @@ use iceberg::{
         S3_ACCESS_KEY_ID, S3_ENDPOINT, S3_PATH_STYLE_ACCESS, S3_REGION, S3_SECRET_ACCESS_KEY,
         S3_SESSION_TOKEN,
     },
-    spec::{DataFileFormat, Schema, TableMetadataBuilder},
+    spec::{DataFileFormat, Schema, TableMetadataBuilder, Transform, UnboundPartitionSpec},
     table::Table,
     transaction::{ApplyTransactionAction, Transaction},
     writer::{
@@ -48,13 +50,16 @@ use iceberg::{
             location_generator::{DefaultFileNameGenerator, DefaultLocationGenerator},
             rolling_writer::RollingFileWriterBuilder,
         },
+        partitioning::{PartitioningWriter as _, fanout_writer::FanoutWriter},
     },
 };
 use iceberg_catalog_rest::{
     REST_CATALOG_PROP_URI, REST_CATALOG_PROP_WAREHOUSE, RestCatalogBuilder,
 };
 use iceberg_storage_opendal::OpenDalResolvingStorageFactory;
-use nisshi_sans_io::{describe_configs_response::DescribeConfigsResult, record::inflated::Batch};
+use nisshi_sans_io::{
+    describe_configs_response::DescribeConfigsResult, record::inflated::Batch, topic_config,
+};
 use parquet::file::properties::WriterProperties;
 use sha2::{Digest as _, Sha256};
 use tracing::{debug, error, warn};
@@ -387,7 +392,15 @@ impl Iceberg {
         Ok(namespace_ident)
     }
 
-    async fn load_or_create_table(&self, name: &str, schema: Schema) -> Result<Table> {
+    /// Loads the table `name`, or creates it. A table that is created has the partitioning in
+    /// `partition_spec`, the value of the topic's `nisshi.lake.partition`; a table that exists
+    /// keeps the partitioning it has, whatever the value.
+    async fn load_or_create_table(
+        &self,
+        name: &str,
+        schema: Schema,
+        partition_spec: Option<&str>,
+    ) -> Result<Table> {
         if let Some(table) = self.tables.lock().map(|guard| guard.get(name).cloned())? {
             return Ok(table);
         }
@@ -423,17 +436,18 @@ impl Iceberg {
 
             table
         } else {
-            match self
-                .catalog
-                .create_table(
-                    &namespace_ident,
-                    TableCreation::builder()
-                        .name(name.into())
-                        .schema(schema.clone())
-                        .build(),
-                )
-                .await
-            {
+            let creation = TableCreation::builder()
+                .name(name.into())
+                .schema(schema.clone());
+
+            let creation = match partition_spec {
+                Some(value) => creation
+                    .partition_spec(partition_spec_from(value, &schema)?)
+                    .build(),
+                None => creation.build(),
+            };
+
+            match self.catalog.create_table(&namespace_ident, creation).await {
                 Ok(table) => {
                     debug!(?table);
                     table
@@ -467,6 +481,57 @@ impl Iceberg {
 
         Ok(table)
     }
+}
+
+/// The partitioning that the value of a topic's `nisshi.lake.partition` asks for: terms
+/// `day(<column>)` and `identity(<column>)` separated by commas, over top-level columns of
+/// `schema`. A day term partitions by the UTC day of a date or timestamp column.
+fn partition_spec_from(value: &str, schema: &Schema) -> Result<UnboundPartitionSpec> {
+    let invalid = |detail: String| {
+        Error::from(iceberg::Error::new(
+            iceberg::ErrorKind::DataInvalid,
+            format!("{}: {detail}", topic_config::LAKE_PARTITION),
+        ))
+    };
+
+    let mut spec = UnboundPartitionSpec::builder();
+
+    for term in value.split(',').map(str::trim) {
+        let (transform, column) = term
+            .strip_suffix(')')
+            .and_then(|term| term.split_once('('))
+            .map(|(transform, column)| (transform.trim(), column.trim()))
+            .ok_or_else(|| {
+                invalid(format!(
+                    "`{term}` is not day(<column>) or identity(<column>)"
+                ))
+            })?;
+
+        let (transform, name) = match transform {
+            "day" => (Transform::Day, format!("{column}_day")),
+            "identity" => (Transform::Identity, column.to_owned()),
+            other => return Err(invalid(format!("unknown transform `{other}` in `{term}`"))),
+        };
+
+        let source = schema
+            .as_struct()
+            .field_by_name(column)
+            .ok_or_else(|| invalid(format!("the table has no top-level column `{column}`")))?;
+
+        spec = spec
+            .add_partition_field(source.id, name, transform)
+            .map_err(|err| invalid(err.to_string()))?;
+    }
+
+    let spec = spec.build();
+
+    // Binding checks that each transform applies to the type of its column.
+    _ = spec
+        .clone()
+        .bind(schema.clone())
+        .map_err(|err| invalid(err.to_string()))?;
+
+    Ok(spec)
 }
 
 /// Numbers the fields of `record_batch` as a catalog numbers the fields of the table it
@@ -721,8 +786,6 @@ impl LakeHouse for Iceberg {
         inflated: &Batch,
         config: DescribeConfigsResult,
     ) -> Result<()> {
-        let _ = config;
-
         let record_batch = if self.flat_columns {
             self.schema_registry
                 .as_flat_arrow(topic, partition, inflated, LakeHouseType::Iceberg)
@@ -746,8 +809,17 @@ impl LakeHouse for Iceberg {
             })
             .inspect_err(|err| debug!(?err))?;
 
+        let partition_spec = config.configs.as_ref().and_then(|configs| {
+            topic_config::lookup(
+                configs
+                    .iter()
+                    .filter_map(|config| Some((config.name.as_str(), config.value.as_deref()?))),
+                topic_config::LAKE_PARTITION,
+            )
+        });
+
         let table = self
-            .load_or_create_table(topic, schema.clone())
+            .load_or_create_table(topic, schema.clone(), partition_spec)
             .await
             .inspect(|table| {
                 for field in table.metadata().current_schema().as_struct().fields() {
@@ -792,21 +864,46 @@ impl LakeHouse for Iceberg {
             ),
         );
 
-        let mut data_file_writer = DataFileWriterBuilder::new(rolling_writer_builder)
-            .build(None)
-            .await
-            .inspect_err(|err| error!(?err))?;
+        let data_file_writer_builder = DataFileWriterBuilder::new(rolling_writer_builder);
 
-        data_file_writer
-            .write(record_batch)
-            .await
-            .inspect_err(|err| debug!(?err))?;
+        // The partitioning is the table's, set when it was created: a file is written for each
+        // partition that the batch has rows of, and all of them are appended by one commit.
+        let partition_spec = table.metadata().default_partition_spec();
 
-        let data_files = data_file_writer
-            .close()
-            .await
-            .inspect(|data_files| debug!(data_files = data_files.len()))
-            .inspect_err(|err| debug!(?err))?;
+        let data_files = if partition_spec.is_unpartitioned() {
+            let mut data_file_writer = data_file_writer_builder
+                .build(None)
+                .await
+                .inspect_err(|err| error!(?err))?;
+
+            data_file_writer
+                .write(record_batch)
+                .await
+                .inspect_err(|err| debug!(?err))?;
+
+            data_file_writer
+                .close()
+                .await
+                .inspect_err(|err| debug!(?err))?
+        } else {
+            let splitter = RecordBatchPartitionSplitter::try_new_with_computed_values(
+                table.metadata().current_schema().clone(),
+                partition_spec.clone(),
+            )?;
+
+            let mut fanout = FanoutWriter::new(data_file_writer_builder);
+
+            for (partition_key, record_batch) in splitter.split(&record_batch)? {
+                fanout
+                    .write(partition_key, record_batch)
+                    .await
+                    .inspect_err(|err| debug!(?err))?;
+            }
+
+            fanout.close().await.inspect_err(|err| debug!(?err))?
+        };
+
+        debug!(data_files = data_files.len());
 
         let tx = Transaction::new(&table);
 
@@ -866,7 +963,9 @@ mod tests {
         ErrorKind, Namespace, TableCommit,
         memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalog},
     };
-    use nisshi_sans_io::record::Record;
+    use nisshi_sans_io::{
+        describe_configs_response::DescribeConfigsResourceResult, record::Record,
+    };
     use object_store::{
         ObjectStoreExt as _, PutPayload, memory::InMemory, path::Path as ObjectPath,
     };
@@ -1047,7 +1146,9 @@ mod tests {
 
         let table_name = alphanumeric_string(5);
 
-        let table = lake_house.load_or_create_table(&table_name, schema).await?;
+        let table = lake_house
+            .load_or_create_table(&table_name, schema, None)
+            .await?;
         lake_house.drop_namespace().await?;
         assert_eq!(table_name, table.identifier().name());
         assert_eq!(namespace, table.identifier().namespace().to_url_string());
@@ -1092,7 +1193,7 @@ mod tests {
             .await?;
 
             let table = lake_house
-                .load_or_create_table(&table_name, schema.clone())
+                .load_or_create_table(&table_name, schema.clone(), None)
                 .await?;
             assert_eq!(table_name, table.identifier().name());
             assert_eq!(namespace, table.identifier().namespace().to_url_string());
@@ -1109,7 +1210,9 @@ mod tests {
             )
             .await?;
 
-            let table = lake_house.load_or_create_table(&table_name, schema).await?;
+            let table = lake_house
+                .load_or_create_table(&table_name, schema, None)
+                .await?;
             lake_house.drop_namespace().await?;
             assert_eq!(table_name, table.identifier().name());
             assert_eq!(namespace, table.identifier().namespace().to_url_string());
@@ -1375,7 +1478,7 @@ mod tests {
         let lake = race_lake(catalog, &namespace)?;
 
         let table = lake
-            .load_or_create_table(&table_name, race_schema()?)
+            .load_or_create_table(&table_name, race_schema()?, None)
             .await?;
         assert_eq!(winner.identifier(), table.identifier());
         assert_eq!(winner.metadata_location(), table.metadata_location());
@@ -1404,7 +1507,7 @@ mod tests {
         let lake = race_lake(catalog, &namespace)?;
 
         assert_matches!(
-            lake.load_or_create_table(&table_name, race_schema()?).await,
+            lake.load_or_create_table(&table_name, race_schema()?, None).await,
             Err(Error::Iceberg(err)) if err.kind() == ErrorKind::TableAlreadyExists
         );
 
@@ -1892,6 +1995,338 @@ mod tests {
 
         assert_eq!(vec![1, 2], stored_quantities(&lake).await?);
         assert_eq!(1, snapshot_count(&lake).await?);
+
+        Ok(())
+    }
+
+    const PARTITION_BY_DAY_AND_VENUE: &str = "day(sent),identity(venue)";
+
+    async fn partitioned_lake(
+        catalog: CatalogWithMissedChecks,
+        key_batch_identity: bool,
+    ) -> Result<Iceberg> {
+        Ok(Iceberg {
+            key_batch_identity,
+            ..store_lake(
+                Arc::new(catalog),
+                &alphanumeric_string(5),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "sent": {"type": "string", "format": "date-time"},
+                        "quantity": {"type": "integer"},
+                        "venue": {"type": "string"}
+                    },
+                    "required": ["sent", "venue"]
+                }),
+                true,
+                true,
+            )
+            .await?
+        })
+    }
+
+    fn event(sent: &str, quantity: i64, venue: &str) -> Value {
+        json!({"sent": sent, "quantity": quantity, "venue": venue})
+    }
+
+    /// A batch of events from an idempotent producer, keyed as the collectors key a send.
+    fn events_batch(
+        producer_id: i64,
+        sequence: i32,
+        base_timestamp: i64,
+        send_id: &str,
+        events: &[Value],
+    ) -> Result<Batch> {
+        let mut batch = Batch::builder()
+            .producer_id(producer_id)
+            .base_sequence(sequence)
+            .base_timestamp(base_timestamp);
+
+        for (position, event) in events.iter().enumerate() {
+            batch = batch.record(
+                Record::builder()
+                    .key(Some(Bytes::from(format!("\"{send_id}:{position}\""))))
+                    .value(serde_json::to_vec(event).map(Bytes::from).map(Into::into)?),
+            );
+        }
+
+        batch.build().map_err(Into::into)
+    }
+
+    async fn store_partitioned(
+        lake: &Iceberg,
+        offset: i64,
+        batch: &Batch,
+        partition: Option<&str>,
+    ) -> Result<()> {
+        let config = partition.map_or_else(DescribeConfigsResult::default, |value| {
+            DescribeConfigsResult::default().configs(Some(vec![
+                DescribeConfigsResourceResult::default()
+                    .name("nisshi.lake.partition".into())
+                    .value(Some(value.into())),
+            ]))
+        });
+
+        lake.store(STORE_TOPIC, 0, offset, batch, config).await
+    }
+
+    async fn quantities_of_events(lake: &Iceberg) -> Result<Vec<i64>> {
+        let rows = stored_rows(lake).await?;
+        let rows = concat_batches(&rows[0].schema(), &rows)?;
+        let mut quantities = rows
+            .column_by_name("quantity")
+            .expect("quantity")
+            .as_primitive::<Int64Type>()
+            .values()
+            .to_vec();
+        quantities.sort_unstable();
+
+        Ok(quantities)
+    }
+
+    /// The table is created with the partitioning of the topic's configuration, and a produce whose rows are on two
+    /// UTC days writes a file for each day (and venue), which one snapshot appends.
+    #[tokio::test]
+    async fn a_produce_across_midnight_writes_a_file_per_day_in_one_snapshot() -> Result<()> {
+        let lake = partitioned_lake(CatalogWithMissedChecks::new(0, 0).await?, false).await?;
+
+        store_partitioned(
+            &lake,
+            0,
+            &events_batch(
+                7,
+                0,
+                1_000,
+                "send-a",
+                &[
+                    event("2026-10-30T23:59:59Z", 1, "a"),
+                    event("2026-10-31T00:00:01Z", 2, "a"),
+                    event("2026-10-30T23:59:58Z", 3, "a"),
+                    event("2026-10-31T00:00:02Z", 4, "b"),
+                ],
+            )?,
+            Some(PARTITION_BY_DAY_AND_VENUE),
+        )
+        .await?;
+
+        let spec = stored_table(&lake)
+            .await?
+            .metadata()
+            .default_partition_spec()
+            .clone();
+        assert_eq!(
+            vec![("sent_day", Transform::Day), ("venue", Transform::Identity)],
+            spec.fields()
+                .iter()
+                .map(|field| (field.name.as_str(), field.transform))
+                .collect::<Vec<_>>()
+        );
+
+        let paths = data_file_paths(&lake).await?;
+        assert_eq!(3, paths.len(), "{paths:?}");
+        for expected in [
+            "sent_day=2026-10-30/venue=a/",
+            "sent_day=2026-10-31/venue=a/",
+            "sent_day=2026-10-31/venue=b/",
+        ] {
+            assert_eq!(
+                1,
+                paths.iter().filter(|path| path.contains(expected)).count(),
+                "{expected} in {paths:?}"
+            );
+        }
+
+        assert_eq!(1, snapshot_count(&lake).await?);
+        assert_eq!(vec![1, 2, 3, 4], quantities_of_events(&lake).await?);
+
+        Ok(())
+    }
+
+    /// The batch id is a property of the snapshot, so the reconcile of a commit that the catalog applied before its
+    /// response was lost, and the identity by keys, work on a partitioned table as on any other.
+    #[tokio::test]
+    async fn the_batch_id_reconcile_and_the_identity_by_keys_work_on_a_partitioned_table()
+    -> Result<()> {
+        let lake = partitioned_lake(
+            CatalogWithMissedChecks::new(0, 0)
+                .await?
+                .with_failing_updates(1, true, false),
+            true,
+        )
+        .await?;
+        let events = [
+            event("2026-10-30T23:59:59Z", 1, "a"),
+            event("2026-10-31T00:00:01Z", 2, "a"),
+        ];
+
+        // the commit is applied and its response lost
+        store_partitioned(
+            &lake,
+            0,
+            &events_batch(7, 0, 1_000, "send-a", &events)?,
+            Some("day(sent)"),
+        )
+        .await?;
+        // the same send from another producer, as a new request, at another offset
+        store_partitioned(
+            &lake,
+            2,
+            &events_batch(21, 0, 9_000, "send-a", &events)?,
+            Some("day(sent)"),
+        )
+        .await?;
+
+        assert_eq!(vec![1, 2], quantities_of_events(&lake).await?);
+        assert_eq!(1, snapshot_count(&lake).await?);
+        assert_eq!(2, data_file_paths(&lake).await?.len());
+
+        // another send is another batch
+        store_partitioned(
+            &lake,
+            4,
+            &events_batch(21, 2, 9_000, "send-b", &events)?,
+            Some("day(sent)"),
+        )
+        .await?;
+        assert_eq!(vec![1, 1, 2, 2], quantities_of_events(&lake).await?);
+        assert_eq!(2, snapshot_count(&lake).await?);
+
+        Ok(())
+    }
+
+    /// A table that exists keeps its partitioning, and one that exists without any keeps none: the
+    /// configuration is read only when the table is created.
+    #[tokio::test]
+    async fn an_existing_unpartitioned_table_ignores_the_partition_configuration() -> Result<()> {
+        let lake = partitioned_lake(CatalogWithMissedChecks::new(0, 0).await?, false).await?;
+
+        store_partitioned(
+            &lake,
+            0,
+            &events_batch(
+                7,
+                0,
+                1_000,
+                "send-a",
+                &[event("2026-10-30T23:59:59Z", 1, "a")],
+            )?,
+            None,
+        )
+        .await?;
+
+        // the same process, and a process that restarted and has no cached table
+        for lake in [
+            lake.clone(),
+            Iceberg {
+                tables: Arc::default(),
+                ..lake.clone()
+            },
+        ] {
+            store_partitioned(
+                &lake,
+                1,
+                &events_batch(
+                    7,
+                    1,
+                    2_000,
+                    "send-b",
+                    &[
+                        event("2026-10-30T23:59:59Z", 2, "a"),
+                        event("2026-10-31T00:00:01Z", 3, "b"),
+                    ],
+                )?,
+                Some(PARTITION_BY_DAY_AND_VENUE),
+            )
+            .await?;
+        }
+
+        assert!(
+            stored_table(&lake)
+                .await?
+                .metadata()
+                .default_partition_spec()
+                .is_unpartitioned()
+        );
+        let paths = data_file_paths(&lake).await?;
+        assert!(
+            paths.iter().all(|path| !path.contains("sent_day=")),
+            "{paths:?}"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_partition_configuration_that_does_not_fit_the_table_creates_nothing() -> Result<()> {
+        let batch = events_batch(
+            7,
+            0,
+            1_000,
+            "send-a",
+            &[event("2026-10-30T23:59:59Z", 1, "a")],
+        )?;
+
+        for value in [
+            "venue",
+            "month(sent)",
+            "day(nowhere)",
+            "day(venue)",
+            "day(sent),day(sent)",
+            "identity(sent",
+            "",
+        ] {
+            let lake = partitioned_lake(CatalogWithMissedChecks::new(0, 0).await?, false).await?;
+
+            let stored = store_partitioned(&lake, 0, &batch, Some(value)).await;
+
+            assert!(stored.is_err(), "{value:?} was accepted");
+            assert!(
+                stored_table(&lake).await.is_err(),
+                "{value:?} created the table"
+            );
+        }
+
+        Ok(())
+    }
+
+    /// A record that has no value for a partition column is in the partition `null`, with the records
+    /// of the produce that have one in theirs.
+    #[tokio::test]
+    async fn a_record_without_a_value_for_a_partition_column_goes_to_the_null_partition()
+    -> Result<()> {
+        let lake = partitioned_lake(CatalogWithMissedChecks::new(0, 0).await?, false).await?;
+
+        store_partitioned(
+            &lake,
+            0,
+            &events_batch(
+                7,
+                0,
+                1_000,
+                "send-a",
+                &[
+                    json!({"sent": "2026-10-30T10:00:00Z", "quantity": 1, "venue": null}),
+                    event("2026-10-30T10:00:00Z", 2, "a"),
+                ],
+            )?,
+            Some(PARTITION_BY_DAY_AND_VENUE),
+        )
+        .await?;
+
+        let paths = data_file_paths(&lake).await?;
+        assert_eq!(2, paths.len(), "{paths:?}");
+        assert!(
+            paths
+                .iter()
+                .any(|path| path.contains("sent_day=2026-10-30/venue=null/"))
+        );
+        assert!(
+            paths
+                .iter()
+                .any(|path| path.contains("sent_day=2026-10-30/venue=a/"))
+        );
+        assert_eq!(vec![1, 2], quantities_of_events(&lake).await?);
 
         Ok(())
     }
