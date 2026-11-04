@@ -191,6 +191,10 @@ pub(crate) static SQL: LazyLock<Cache> = LazyLock::new(|| {
             include_sql!("lite/policy_delete.sql"),
         ),
         (
+            "lite/record_rowid_bounds.sql",
+            include_sql!("lite/record_rowid_bounds.sql"),
+        ),
+        (
             "lite/policy_delete_bytes.sql",
             include_sql!("lite/policy_delete_bytes.sql"),
         ),

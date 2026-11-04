@@ -45,11 +45,16 @@ deletion as materialized (
     end
 ),
 
+-- Only the rows of one window of row ids: the caller sweeps the table window by window, so the
+-- write lock is held for the rows of a window, not for the whole table. CROSS JOIN keeps record
+-- as the outer loop, so SQLite reads the window by row id. Left to choose, it walks every
+-- partition's rows in the primary key index for each window.
 ancient as (
     select r.topition, r.offset_id
     from record r
-    join deletion del on del.topition = r.topition
-    where $2 - r.timestamp > del.retention_ms
+    cross join deletion del on del.topition = r.topition
+    where r.rowid > $4 and r.rowid <= $5
+    and $2 - r.timestamp > del.retention_ms
 )
 
 delete from record
