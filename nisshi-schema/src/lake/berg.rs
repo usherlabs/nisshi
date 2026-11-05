@@ -57,7 +57,10 @@ use iceberg_storage_opendal::OpenDalResolvingStorageFactory;
 use nisshi_sans_io::{
     describe_configs_response::DescribeConfigsResult, record::inflated::Batch, topic_config,
 };
-use parquet::file::properties::WriterProperties;
+use parquet::{
+    basic::{Compression, ZstdLevel},
+    file::properties::WriterProperties,
+};
 use sha2::{Digest as _, Sha256};
 use tracing::{debug, error, warn};
 use url::Url;
@@ -845,8 +848,13 @@ impl LakeHouse for Iceberg {
         let commit_uuid = Uuid::now_v7();
         debug!(%commit_uuid);
 
+        // The library's default is no compression, and its writer takes none from the table's
+        // `write.parquet.compression-codec`. Level 1 is the cheapest level of zstd; data
+        // files are most of the bytes that the broker sends to the object store.
         let parquet_writer_builder = ParquetWriterBuilder::new(
-            WriterProperties::default(),
+            WriterProperties::builder()
+                .set_compression(Compression::ZSTD(ZstdLevel::try_new(1)?))
+                .build(),
             table.metadata().current_schema().clone(),
         );
 
@@ -2434,6 +2442,68 @@ mod tests {
 
         assert!(error.is_transient(), "{error}");
         assert_eq!(0, snapshot_count(&lake).await?);
+
+        Ok(())
+    }
+
+    /// The compression of every column chunk of every data file of the table, from the footers of the files.
+    async fn data_file_codecs(lake: &Iceberg) -> Result<Vec<Compression>> {
+        let table = stored_table(lake).await?;
+        let mut codecs = Vec::new();
+
+        for path in data_file_paths(lake).await? {
+            let bytes = table.file_io().new_input(&path)?.read().await?;
+            let builder =
+                parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes)?;
+
+            for row_group in builder.metadata().row_groups() {
+                codecs.extend(
+                    row_group
+                        .columns()
+                        .iter()
+                        .map(|column| column.compression()),
+                );
+            }
+        }
+
+        Ok(codecs)
+    }
+
+    /// The data files are written with zstd, whether the table is partitioned or not, and they read back as written.
+    #[tokio::test]
+    async fn data_files_are_zstd_compressed_in_a_partitioned_and_an_unpartitioned_table()
+    -> Result<()> {
+        let zstd = Compression::ZSTD(ZstdLevel::try_new(1)?);
+
+        let unpartitioned = nested_lake(CatalogWithMissedChecks::new(0, 0).await?).await?;
+        store_batch(&unpartitioned, 0, &quantities(&[1, 2, 3])?).await?;
+        let codecs = data_file_codecs(&unpartitioned).await?;
+        assert!(!codecs.is_empty());
+        assert!(codecs.iter().all(|codec| *codec == zstd), "{codecs:?}");
+        assert_eq!(vec![1, 2, 3], stored_quantities(&unpartitioned).await?);
+
+        let partitioned =
+            partitioned_lake(CatalogWithMissedChecks::new(0, 0).await?, false).await?;
+        store_partitioned(
+            &partitioned,
+            0,
+            &events_batch(
+                7,
+                0,
+                1_000,
+                "send-a",
+                &[
+                    event("2026-10-30T23:59:59Z", 1, "a"),
+                    event("2026-10-31T00:00:01Z", 2, "b"),
+                ],
+            )?,
+            Some(PARTITION_BY_DAY_AND_VENUE),
+        )
+        .await?;
+        assert_eq!(2, data_file_paths(&partitioned).await?.len());
+        let codecs = data_file_codecs(&partitioned).await?;
+        assert!(codecs.iter().all(|codec| *codec == zstd), "{codecs:?}");
+        assert_eq!(vec![1, 2], quantities_of_events(&partitioned).await?);
 
         Ok(())
     }
