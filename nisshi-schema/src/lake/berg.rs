@@ -63,7 +63,7 @@ use tracing::{debug, error, warn};
 use url::Url;
 use uuid::Uuid;
 
-use super::House;
+use super::{House, catalog_retry::RetryingCatalog};
 
 fn env_mapping(k: &str) -> Option<&str> {
     match k {
@@ -335,7 +335,7 @@ pub async fn iceberg_catalog(
                 .await
                 .map_err(|e| Error::Iceberg(Box::new(e)))?;
 
-            Ok(Arc::new(catalog) as Arc<dyn Catalog>)
+            Ok(Arc::new(RetryingCatalog::new(Arc::new(catalog))) as Arc<dyn Catalog>)
         }
 
         ("memory", _) => {
@@ -979,6 +979,7 @@ mod tests {
             atomic::{AtomicUsize, Ordering},
         },
         thread,
+        time::Duration,
     };
     use tracing::subscriber::DefaultGuard;
     use tracing_subscriber::EnvFilter;
@@ -1250,6 +1251,7 @@ mod tests {
         updates_to_fail_before_commit: AtomicUsize,
         updates_to_fail_after_commit: AtomicUsize,
         failures_are_retryable: bool,
+        failure_message: &'static str,
     }
 
     impl CatalogWithMissedChecks {
@@ -1271,11 +1273,18 @@ mod tests {
                 updates_to_fail_before_commit: AtomicUsize::new(0),
                 updates_to_fail_after_commit: AtomicUsize::new(0),
                 failures_are_retryable: false,
+                failure_message: "connection lost",
             })
         }
 
         /// Fails the next table updates as a lost connection does: with `after_commit` the
         /// catalog has applied the update when the failure is reported, otherwise it has not.
+        /// The failed updates fail as the REST client fails when the connection is lost.
+        fn failing_as_the_rest_client_does(mut self) -> Self {
+            self.failure_message = "Failed to execute http request";
+            self
+        }
+
         fn with_failing_updates(
             mut self,
             count: usize,
@@ -1392,7 +1401,7 @@ mod tests {
 
         async fn update_table(&self, commit: TableCommit) -> iceberg::Result<Table> {
             let connection_lost = || {
-                iceberg::Error::new(ErrorKind::Unexpected, "connection lost")
+                iceberg::Error::new(ErrorKind::Unexpected, self.failure_message)
                     .with_retryable(self.failures_are_retryable)
             };
 
@@ -2324,6 +2333,107 @@ mod tests {
                 .any(|path| path.contains("sent_day=2026-10-30/venue=a/"))
         );
         assert_eq!(vec![1, 2], quantities_of_events(&lake).await?);
+
+        Ok(())
+    }
+
+    fn retrying(catalog: CatalogWithMissedChecks) -> Arc<dyn Catalog> {
+        Arc::new(RetryingCatalog::with_backoff(
+            Arc::new(catalog),
+            4,
+            Duration::from_millis(5),
+            Duration::from_millis(20),
+        ))
+    }
+
+    async fn lake_over(catalog: Arc<dyn Catalog>) -> Result<Iceberg> {
+        Ok(Iceberg {
+            catalog,
+            ..nested_lake(CatalogWithMissedChecks::new(0, 0).await?).await?
+        })
+    }
+
+    /// The connection to the catalog is lost during a commit, before the catalog applied it: the commit is made again,
+    /// from a fresh load of the table, and the batch is stored once.
+    #[tokio::test]
+    async fn a_commit_lost_before_it_was_applied_is_made_again_and_stored_once() -> Result<()> {
+        let lake = lake_over(retrying(
+            CatalogWithMissedChecks::new(0, 0)
+                .await?
+                .failing_as_the_rest_client_does()
+                .with_failing_updates(2, false, false),
+        ))
+        .await?;
+
+        store_batch(&lake, 7, &quantities(&[1, 2])?).await?;
+
+        assert_eq!(vec![1, 2], stored_quantities(&lake).await?);
+        assert_eq!(1, snapshot_count(&lake).await?);
+
+        Ok(())
+    }
+
+    /// The catalog applied the commit and the response was lost: the load before the next commit finds the batch,
+    /// which is not committed again.
+    #[tokio::test]
+    async fn a_commit_lost_after_it_was_applied_is_not_made_again() -> Result<()> {
+        let lake = lake_over(retrying(
+            CatalogWithMissedChecks::new(0, 0)
+                .await?
+                .failing_as_the_rest_client_does()
+                .with_failing_updates(1, true, false),
+        ))
+        .await?;
+
+        store_batch(&lake, 7, &quantities(&[1, 2])?).await?;
+
+        assert_eq!(vec![1, 2], stored_quantities(&lake).await?);
+        assert_eq!(1, snapshot_count(&lake).await?);
+
+        Ok(())
+    }
+
+    /// A commit that fails for a reason that is not the connection or the server is not made again, and the error
+    /// is not one that a client sends the batch again after.
+    #[tokio::test]
+    async fn a_commit_that_fails_for_another_reason_is_not_made_again() -> Result<()> {
+        let lake = lake_over(retrying(
+            CatalogWithMissedChecks::new(0, 0)
+                .await?
+                .with_failing_updates(1, false, false),
+        ))
+        .await?;
+
+        let error = store_batch(&lake, 7, &quantities(&[1, 2])?)
+            .await
+            .expect_err("the commit fails");
+
+        assert!(!error.is_transient(), "{error}");
+
+        // the failure was the only one: nothing was stored, and a second store does
+        store_batch(&lake, 7, &quantities(&[1, 2])?).await?;
+        assert_eq!(vec![1, 2], stored_quantities(&lake).await?);
+
+        Ok(())
+    }
+
+    /// Whatever stays wrong after the attempts reaches the client as an error that it sends the batch again after.
+    #[tokio::test]
+    async fn a_commit_that_keeps_failing_is_a_transient_error_and_stores_nothing() -> Result<()> {
+        let lake = lake_over(retrying(
+            CatalogWithMissedChecks::new(0, 0)
+                .await?
+                .failing_as_the_rest_client_does()
+                .with_failing_updates(100, false, false),
+        ))
+        .await?;
+
+        let error = store_batch(&lake, 7, &quantities(&[1, 2])?)
+            .await
+            .expect_err("the commit fails");
+
+        assert!(error.is_transient(), "{error}");
+        assert_eq!(0, snapshot_count(&lake).await?);
 
         Ok(())
     }

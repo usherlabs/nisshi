@@ -201,17 +201,38 @@ fn rejection(batch: &deflated::Batch) -> Option<(ErrorCode, &'static str)> {
 /// producer can recover from on its own (the Java producer splits a batch of
 /// more than one record and retries). `UNKNOWN_SERVER_ERROR` is reserved for
 /// failures the client did not cause.
+///
+/// A failure that a later attempt does not share, such as a dropped connection to the lake's
+/// catalog or a database that was locked for longer than the busy timeout, is
+/// `REQUEST_TIMED_OUT`: KafkaJS and librdkafka send the batch again after it (the Java client
+/// as well), where they give up after `UNKNOWN_SERVER_ERROR`. The batch may have been stored,
+/// which the client's resend finds out: an idempotent producer's resend, and a resend of the
+/// same keys and values with `--key-batch-identity`, are answered with the stored batch.
 fn storage_error_code(error: &Error) -> ErrorCode {
     match error {
         Error::Api(error_code) => *error_code,
         Error::SansIo(nisshi_sans_io::Error::MessageMaxSizeExceeded(_))
         | Error::MessageTooLarge { .. } => ErrorCode::MessageTooLarge,
+        Error::Schema(error) if error.is_transient() => ErrorCode::RequestTimedOut,
+        #[cfg(feature = "libsql")]
+        Error::LibSql(error) if is_busy(error) => ErrorCode::RequestTimedOut,
         _ => ErrorCode::UnknownServerError,
     }
 }
 
+/// The database was locked, or busy, for longer than the busy timeout.
+#[cfg(feature = "libsql")]
+fn is_busy(error: &libsql::Error) -> bool {
+    use libsql::ffi::{SQLITE_BUSY, SQLITE_LOCKED};
+
+    // The low byte is the primary result code; the rest is the extended code.
+    matches!(error, libsql::Error::SqliteFailure(code, _) if matches!(code & 0xff, SQLITE_BUSY | SQLITE_LOCKED))
+}
+
 #[cfg(test)]
 mod rejection_tests {
+    use std::sync::Arc;
+
     use nisshi_sans_io::Compression;
 
     use super::*;
@@ -376,6 +397,43 @@ mod rejection_tests {
             let error = result.expect_err("a batch without record data must not decode");
             assert_eq!(ErrorCode::InvalidRecord, storage_error_code(&error));
         }
+    }
+
+    /// A database that stayed locked for the busy timeout, and a lake failure that a later attempt does
+    /// not share, are errors that clients send the batch again after.
+    #[cfg(feature = "libsql")]
+    #[test]
+    fn a_locked_database_is_request_timed_out_and_another_database_error_is_not() {
+        use libsql::ffi::{SQLITE_BUSY, SQLITE_CONSTRAINT_UNIQUE, SQLITE_LOCKED};
+
+        for code in [SQLITE_BUSY, SQLITE_LOCKED, SQLITE_BUSY | (1 << 8)] {
+            assert_eq!(
+                ErrorCode::RequestTimedOut,
+                storage_error_code(&Error::LibSql(Arc::new(libsql::Error::SqliteFailure(
+                    code,
+                    "database is locked".into()
+                )))),
+                "{code}"
+            );
+        }
+
+        assert_eq!(
+            ErrorCode::UnknownServerError,
+            storage_error_code(&Error::LibSql(Arc::new(libsql::Error::SqliteFailure(
+                SQLITE_CONSTRAINT_UNIQUE,
+                "UNIQUE constraint failed".into()
+            ))))
+        );
+    }
+
+    #[test]
+    fn a_lake_error_that_no_attempt_cures_is_unknown_server_error() {
+        assert_eq!(
+            ErrorCode::UnknownServerError,
+            storage_error_code(&Error::Schema(Arc::new(
+                nisshi_schema::Error::BuilderExhausted
+            )))
+        );
     }
 
     #[test]
@@ -1349,13 +1407,17 @@ where
                 // Logged once, here, with the partition: a rejection
                 // the client caused is a warning, an internal failure
                 // is an error.
-                if error_code == ErrorCode::UnknownServerError {
+                if matches!(
+                    error_code,
+                    ErrorCode::UnknownServerError | ErrorCode::RequestTimedOut
+                ) {
                     error!(
                         topic = name,
                         partition = partition.index,
                         producer_id,
                         producer_epoch,
                         base_sequence,
+                        ?error_code,
                         ?error,
                         "produce failed"
                     );

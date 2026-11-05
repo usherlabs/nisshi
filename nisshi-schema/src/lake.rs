@@ -32,6 +32,9 @@ use url::Url;
 #[cfg(feature = "iceberg")]
 pub mod berg;
 
+#[cfg(feature = "iceberg")]
+pub(crate) mod catalog_retry;
+
 #[cfg(feature = "delta")]
 pub mod delta;
 
