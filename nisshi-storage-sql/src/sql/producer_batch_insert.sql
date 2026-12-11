@@ -1,4 +1,6 @@
 -- -*- mode: sql; sql-product: sqlite; -*-
+-- Copyright (c) Solace Corporation
+--
 -- Copyright ⓒ 2024-2026 Peter Morgan <peter.james.morgan@gmail.com>
 --
 -- Licensed under the Apache License, Version 2.0 (the "License");
