@@ -20,11 +20,11 @@ use crate::{
     database_file,
     schema::{RecordedSchema, SchemaAction, schema_action},
     sql::{
-        self, Cache, batch_identity_select, lite_record_rowid_bounds, ColumnErrorCount, Query, QueryRow, QueryRowCursor, ROWS_PER_FETCH,
-        consumer_group_select, default_hash, driver::KafkaTimestamp, driver::sqlite::StoredTime,
-        header_fetch, idempotent_epoch_check, idempotent_sequence_check, list_offset,
-        producer_batch_select, producer_epoch_current_for_producer, producer_epoch_for_current_txn,
-        producer_epoch_insert,
+        self, Cache, ColumnErrorCount, Query, QueryRow, QueryRowCursor, ROWS_PER_FETCH,
+        batch_identity_select, consumer_group_select, default_hash, driver::KafkaTimestamp,
+        driver::sqlite::StoredTime, header_fetch, idempotent_epoch_check,
+        idempotent_sequence_check, list_offset, lite_record_rowid_bounds, producer_batch_select,
+        producer_epoch_current_for_producer, producer_epoch_for_current_txn, producer_epoch_insert,
         producer_epochs_select, producer_insert, producer_select_for_update, record_fetch,
         remove_comments, result_columns::ResultColumns, topic_by_cluster,
         topic_configuration_select, topic_configuration_select_name, topic_configuration_upsert,
@@ -200,6 +200,40 @@ static SQL_ERROR: LazyLock<Counter<u64>> = LazyLock::new(|| {
         .build()
 });
 
+/// How many partitions a request writes at once when their batches go to the lake, which commits
+/// a batch in a round trip to its catalog.
+const PRODUCE_CONCURRENCY_WITH_LAKE: usize = 8;
+
+/// How long a produce waited for the lock of its topic, which another produce of the topic holds
+/// while it stores its batch in the lake.
+static PRODUCE_TOPIC_WAIT_DURATION: LazyLock<Histogram<u64>> = LazyLock::new(|| {
+    METER
+        .u64_histogram("nisshi_sqlite_produce_topic_wait_duration")
+        .with_unit("ms")
+        .with_description("The time a produce waited for the lock of its topic in milliseconds")
+        .build()
+});
+
+/// How long a produce's transaction waited for the engine's write permit and then ran.
+static PRODUCE_TRANSACTION_DURATION: LazyLock<Histogram<u64>> = LazyLock::new(|| {
+    METER
+        .u64_histogram("nisshi_sqlite_produce_transaction_duration")
+        .with_unit("ms")
+        .with_description(
+            "The time a produce transaction waited for the write permit and ran in milliseconds",
+        )
+        .build()
+});
+
+/// How long a produce took to store its batch in the lake, commit included.
+static PRODUCE_LAKE_STORE_DURATION: LazyLock<Histogram<u64>> = LazyLock::new(|| {
+    METER
+        .u64_histogram("nisshi_sqlite_produce_lake_store_duration")
+        .with_unit("ms")
+        .with_description("The time a produce took to store its batch in the lake in milliseconds")
+        .build()
+});
+
 fn elapsed_millis(start: SystemTime) -> u64 {
     start
         .elapsed()
@@ -280,6 +314,35 @@ pub(crate) struct Delegate {
 
     /// How long a stored batch's identity is remembered; `None` when the engine does not look.
     batch_dedupe: Option<Duration>,
+
+    /// The permit that the engine's writes share with the [`SemaphoreProxy`] in front of it. A
+    /// produce takes it for each of its transactions, and not while it stores a batch in the
+    /// lake. `None` when nothing in front of the engine serialises its calls.
+    writes: Option<Arc<Semaphore>>,
+
+    /// A lock for each topic, which a produce holds from its first transaction to its last, so
+    /// that the batches of a topic are stored in the lake one at a time, in the order of their
+    /// offsets, while the produces of other topics go on.
+    topic_locks: Arc<Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+
+    /// Held shared by each produce, and alone by each call that ends a transaction, whose control
+    /// batches take offsets on partitions that a produce may be storing a batch in the lake for.
+    produces: Arc<tokio::sync::RwLock<()>>,
+}
+
+/// What [`Delegate::produce_in_tx`] did with a batch.
+#[derive(Debug)]
+enum Produced {
+    /// The transaction records the batch at this offset: commit it.
+    At(i64),
+
+    /// The batch goes to the lake at `offset` before anything records it. The transaction has
+    /// written nothing: roll it back, store the batch, and produce it again with `stored` set to
+    /// `offset`.
+    StoreInLake {
+        offset: i64,
+        config: DescribeConfigsResult,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -1114,10 +1177,11 @@ impl Delegate {
         &self,
         transaction_id: Option<&str>,
         topition: &Topition,
-        deflated: deflated::Batch,
-        inflated: inflated::Batch,
+        deflated: &deflated::Batch,
+        inflated: &inflated::Batch,
+        stored: Option<i64>,
         connection: &PoolConnection,
-    ) -> Result<i64> {
+    ) -> Result<Produced> {
         let start = SystemTime::now();
 
         let topic = topition.topic();
@@ -1127,7 +1191,7 @@ impl Delegate {
 
         if deflated.is_idempotent() {
             match self
-                .idempotent_message_check(transaction_id, topition, &deflated, connection)
+                .idempotent_message_check(transaction_id, topition, deflated, connection)
                 .await
                 .inspect_err(|err| error!(?err))?
             {
@@ -1143,7 +1207,7 @@ impl Delegate {
                         "answered a batch that the broker stored before with its stored offset"
                     );
 
-                    return Ok(base_offset);
+                    return Ok(Produced::At(base_offset));
                 }
             }
         }
@@ -1152,7 +1216,7 @@ impl Delegate {
             && deflated.is_transactional()
             && !deflated.is_control()
         {
-            self.txn_produce_partition_check(transaction_id, topition, &deflated, connection)
+            self.txn_produce_partition_check(transaction_id, topition, deflated, connection)
                 .await?;
         }
 
@@ -1167,7 +1231,7 @@ impl Delegate {
 
         let limit =
             max_message_bytes::limit(topition.topic(), watermarks.max_message_bytes.as_deref());
-        max_message_bytes::ensure_batch_fits(&deflated, limit)?;
+        max_message_bytes::ensure_batch_fits(deflated, limit)?;
         let watermark_select_for_write::Row { low, high, .. } = watermarks;
 
         debug!(?low, ?high);
@@ -1191,7 +1255,7 @@ impl Delegate {
         if let Some((digest, window)) = &identity {
             let window = format!("-{} seconds", window.as_secs());
 
-            let stored = connection
+            let known = connection
                 .query_first(
                     batch_identity_select::QUERY,
                     (
@@ -1205,7 +1269,7 @@ impl Delegate {
                 .await
                 .inspect_err(|err| error!(?err))?;
 
-            if let Some(batch_identity_select::Row { base_offset }) = stored {
+            if let Some(batch_identity_select::Row { base_offset }) = known {
                 warn!(
                     ?topition,
                     deflated.producer_id,
@@ -1217,12 +1281,55 @@ impl Delegate {
                 // The producer counts the batch as delivered, so its sequence has advanced (above) and its
                 // resend is answered from here on like the batch it repeats.
                 if idempotent {
-                    self.remember_producer_batch(topition, &deflated, base_offset, connection)
+                    self.remember_producer_batch(topition, deflated, base_offset, connection)
                         .await?;
                 }
 
-                return Ok(base_offset);
+                return Ok(Produced::At(base_offset));
             }
+        }
+
+        let attributes = BatchAttribute::try_from(inflated.attributes)?;
+
+        // A batch for the lake is stored there before the transaction that records it, so that
+        // the lake's commit holds neither the database write lock nor the engine's write permit.
+        // The first pass stops here having written nothing, and the caller produces the batch
+        // again once the lake has it, at the offset that the lake stored it at.
+        if !attributes.control && self.lake.is_some() {
+            let config = self
+                .describe_config(topic, ConfigResource::Topic, None)
+                .await
+                .inspect_err(|err| error!(?err))?;
+
+            if TopicConfiguration::described(topic, config.clone())?.validates_schema() {
+                let offset = high.unwrap_or_default();
+
+                match stored {
+                    None => {
+                        return Ok(Produced::StoreInLake { offset, config });
+                    }
+
+                    // The topic's lock keeps other produces off the partition while its batch is
+                    // stored, but the batch is in the lake at `stored`: recording it at another
+                    // offset would make the topic and the lake table disagree.
+                    Some(stored) if stored != offset => {
+                        return Err(Error::LakeOffsetMoved {
+                            topic: topic.to_owned(),
+                            partition,
+                            stored,
+                            offset,
+                        });
+                    }
+
+                    Some(_) => {}
+                }
+            } else {
+                lake_skip::warn_once(topic);
+            }
+        }
+
+        if let Some((digest, window)) = &identity {
+            let window = format!("-{} seconds", window.as_secs());
 
             _ = connection
                 .execute(
@@ -1249,7 +1356,7 @@ impl Delegate {
         }
 
         if idempotent {
-            self.remember_producer_batch(topition, &deflated, high.unwrap_or_default(), connection)
+            self.remember_producer_batch(topition, deflated, high.unwrap_or_default(), connection)
                 .await?;
         }
 
@@ -1259,8 +1366,6 @@ impl Delegate {
         // re-deflates with the codec the producer used, as Kafka does with
         // compression.type=producer.
         let produced_attributes = BatchAttribute::try_from(deflated.attributes).map(i16::from)?;
-
-        let attributes = BatchAttribute::try_from(inflated.attributes)?;
 
         debug!(after_attributes = elapsed_millis(start));
 
@@ -1406,32 +1511,9 @@ impl Delegate {
             .inspect(|n| debug!(?n, after_watermark_update = elapsed_millis(start)))
             .inspect_err(|err| error!(?err))?;
 
-        if !attributes.control
-            && let Some(ref lake) = self.lake
-        {
-            let config = self
-                .describe_config(topition.topic(), ConfigResource::Topic, None)
-                .await
-                .inspect_err(|err| error!(?err))?;
-
-            if TopicConfiguration::described(topition.topic(), config.clone())?.validates_schema() {
-                lake.store(
-                    topition.topic(),
-                    topition.partition(),
-                    high.unwrap_or_default(),
-                    &inflated,
-                    config,
-                )
-                .await
-                .inspect_err(|err| error!(?err))?;
-            } else {
-                lake_skip::warn_once(topition.topic());
-            }
-        }
-
         debug!(after_all_done = elapsed_millis(start));
 
-        Ok(high.unwrap_or_default()).inspect(|_| {
+        Ok(Produced::At(high.unwrap_or_default())).inspect(|_| {
             PRODUCE_IN_TX_DURATION.record(
                 elapsed_millis(start),
                 &[KeyValue::new("cluster_id", self.cluster.clone())],
@@ -1501,9 +1583,25 @@ impl Delegate {
             // while this transaction holds the database write lock.
             let inflated = inflated::Batch::try_from(&batch)?;
 
-            let offset = self
-                .produce_in_tx(Some(transaction_id), &topition, batch, inflated, connection)
-                .await?;
+            // A control batch never goes to the lake, so the transaction records it at once.
+            let offset = match self
+                .produce_in_tx(
+                    Some(transaction_id),
+                    &topition,
+                    &batch,
+                    &inflated,
+                    None,
+                    connection,
+                )
+                .await?
+            {
+                Produced::At(offset) => offset,
+                Produced::StoreInLake { .. } => {
+                    return Err(Error::Message(String::from(
+                        "a control batch was sent to the lake",
+                    )));
+                }
+            };
 
             debug!(offset, ?topition);
 
@@ -3221,6 +3319,9 @@ impl Builder<String, i32, Url, Url> {
                         maintenance: Arc::new(Semaphore::new(1)),
                         compaction,
                         batch_dedupe,
+                        writes: None,
+                        topic_locks: Arc::default(),
+                        produces: Arc::default(),
                     };
 
                     server.spawn(async move {
@@ -3277,25 +3378,40 @@ impl Builder<String, i32, Url, Url> {
                 maintenance: Arc::new(Semaphore::new(1)),
                 compaction,
                 batch_dedupe,
+                writes: None,
+                topic_locks: Arc::default(),
+                produces: Arc::default(),
             }) as Box<dyn Storage>)),
 
-            CommunicationMode::Semaphore => Ok(Arc::new(Box::new(SemaphoreProxy::new(Delegate {
-                cluster: self.cluster,
-                node: self.node,
-                advertised_listener: self.advertised_listener,
-                pool: Pool::builder(ConnectionManager {
-                    db: Arc::new(Mutex::new(db)),
-                    busy_timeout,
-                    synchronous,
-                })
-                .build()?,
-                schemas: self.schemas,
-                lake: self.lake,
-                vacuum_into,
-                maintenance: Arc::new(Semaphore::new(1)),
-                compaction,
-                batch_dedupe,
-            })) as Box<dyn Storage>)),
+            CommunicationMode::Semaphore => {
+                // The proxy and the engine share one write permit: the proxy takes it for each
+                // call except the writes of a produce, which the engine takes it for itself.
+                let writes = Arc::new(Semaphore::new(1));
+
+                Ok(Arc::new(Box::new(SemaphoreProxy::sharing_writes(
+                    Delegate {
+                        cluster: self.cluster,
+                        node: self.node,
+                        advertised_listener: self.advertised_listener,
+                        pool: Pool::builder(ConnectionManager {
+                            db: Arc::new(Mutex::new(db)),
+                            busy_timeout,
+                            synchronous,
+                        })
+                        .build()?,
+                        schemas: self.schemas,
+                        lake: self.lake,
+                        vacuum_into,
+                        maintenance: Arc::new(Semaphore::new(1)),
+                        compaction,
+                        batch_dedupe,
+                        writes: Some(writes.clone()),
+                        topic_locks: Arc::default(),
+                        produces: Arc::default(),
+                    },
+                    writes,
+                )) as Box<dyn Storage>))
+            }
         }
     }
 }
@@ -3336,10 +3452,13 @@ fn group_detail_with_version(
 }
 
 impl Delegate {
-    /// Writes `deflated` to `topition` in one transaction, with `inflated` as its decoded records,
-    /// or with the records that this decodes from `deflated` when the caller passed none. Both
-    /// produce methods call this, so that each produce decodes, writes and records its duration in
-    /// one place.
+    /// Writes `deflated` to `topition`, with `inflated` as its decoded records, or with the records
+    /// that this decodes from `deflated` when the caller passed none. Both produce methods call
+    /// this, so that each produce decodes, writes and records its duration in one place.
+    ///
+    /// A batch that goes to the lake is stored there between two transactions: the first finds
+    /// its offset and writes nothing, and the second records it at that offset. The topic's lock,
+    /// held throughout, keeps the topic's other produces from taking the offset meanwhile.
     async fn produce_batch(
         &self,
         transaction_id: Option<&str>,
@@ -3347,12 +3466,9 @@ impl Delegate {
         deflated: deflated::Batch,
         inflated: Option<inflated::Batch>,
     ) -> Result<i64> {
-        // This runs while the delegate serves the request, so the wait for a decode permit holds
-        // the engine's single permit. A caller that passes `inflated` skips this decode.
-        //
-        // The batch is inflated before the transaction starts, so the wait
-        // for a decode permit and the decode do not hold a connection or the
-        // database write lock.
+        // The batch is inflated before the produce takes its topic's lock or the write permit, so
+        // the wait for a decode permit and the decode hold neither. A caller that passes
+        // `inflated` skips this decode.
         let inflated = match inflated {
             Some(inflated) => inflated,
             None => inflate(deflated.clone())
@@ -3361,6 +3477,98 @@ impl Delegate {
         };
 
         let start = SystemTime::now();
+        let topic = topition.topic();
+        let partition = topition.partition();
+        let topic_attribute = [KeyValue::new("topic", topic.to_owned())];
+
+        let topic_lock = self.topic_lock(topic)?;
+        let _topic = topic_lock.lock().await;
+        let _produces = self.produces.read().await;
+
+        let topic_wait = elapsed_millis(start);
+        PRODUCE_TOPIC_WAIT_DURATION.record(topic_wait, &topic_attribute);
+
+        let offset = match self
+            .produce_once(transaction_id, topition, &deflated, &inflated, None)
+            .await?
+        {
+            Produced::At(offset) => offset,
+
+            Produced::StoreInLake { offset, config } => {
+                let lake = self.lake.as_ref().ok_or_else(|| {
+                    Error::Message(String::from("a batch was sent to a lake that is not there"))
+                })?;
+
+                let store_start = SystemTime::now();
+
+                lake.store(topic, partition, offset, &inflated, config)
+                    .await
+                    .inspect_err(|err| error!(?err, topic, partition, offset))?;
+
+                let lake_store = elapsed_millis(store_start);
+                PRODUCE_LAKE_STORE_DURATION.record(lake_store, &topic_attribute);
+
+                match self
+                    .produce_once(transaction_id, topition, &deflated, &inflated, Some(offset))
+                    .await?
+                {
+                    Produced::At(recorded) => {
+                        info!(
+                            topic,
+                            partition,
+                            offset = recorded,
+                            topic_wait_ms = topic_wait,
+                            lake_store_ms = lake_store,
+                            elapsed_ms = elapsed_millis(start),
+                            "produced a batch to the lake"
+                        );
+
+                        recorded
+                    }
+
+                    Produced::StoreInLake { .. } => {
+                        return Err(Error::Message(String::from(
+                            "a batch stored in the lake was sent to the lake again",
+                        )));
+                    }
+                }
+            }
+        };
+
+        DELEGATE_REQUEST_DURATION.record(
+            elapsed_millis(start),
+            &[StorageOperation::Produce.attribute()],
+        );
+
+        Ok(offset)
+    }
+
+    /// Returns the lock of `topic`, which every produce of the topic takes.
+    fn topic_lock(&self, topic: &str) -> Result<Arc<tokio::sync::Mutex<()>>> {
+        let mut locks = self.topic_locks.lock()?;
+        Ok(Arc::clone(locks.entry(topic.to_owned()).or_default()))
+    }
+
+    /// Takes the engine's write permit, when it shares one with the proxy in front of it.
+    async fn write_permit(&self) -> Result<Option<tokio::sync::SemaphorePermit<'_>>> {
+        match &self.writes {
+            Some(writes) => writes.acquire().await.map(Some).map_err(Into::into),
+            None => Ok(None),
+        }
+    }
+
+    /// Runs [`Delegate::produce_in_tx`] in one transaction while it holds the write permit, and
+    /// commits the transaction unless the batch has to go to the lake first.
+    async fn produce_once(
+        &self,
+        transaction_id: Option<&str>,
+        topition: &Topition,
+        deflated: &deflated::Batch,
+        inflated: &inflated::Batch,
+        stored: Option<i64>,
+    ) -> Result<Produced> {
+        let start = SystemTime::now();
+        let _permit = self.write_permit().await?;
 
         let pc = self.connection().await?;
 
@@ -3368,8 +3576,8 @@ impl Delegate {
             debug!(after_produce_transaction = elapsed_millis(start));
         })?;
 
-        let high = self
-            .produce_in_tx(transaction_id, topition, deflated, inflated, &pc)
+        let produced = self
+            .produce_in_tx(transaction_id, topition, deflated, inflated, stored, &pc)
             .await
             .inspect(|_| {
                 debug!(after_produce_in_tx = elapsed_millis(start));
@@ -3385,18 +3593,17 @@ impl Delegate {
                 err => error!(?err),
             })?;
 
-        pc.commit(tx)
-            .await
-            .and(Ok(high))
-            .inspect_err(|err| error!(?err))
-            .inspect(|_| {
-                debug!(after_produce_commit = elapsed_millis(start));
+        match produced {
+            Produced::At(_) => pc.commit(tx).await.inspect_err(|err| error!(?err))?,
+            Produced::StoreInLake { .. } => tx.rollback().await.inspect_err(|err| error!(?err))?,
+        }
 
-                DELEGATE_REQUEST_DURATION.record(
-                    elapsed_millis(start),
-                    &[StorageOperation::Produce.attribute()],
-                )
-            })
+        PRODUCE_TRANSACTION_DURATION.record(
+            elapsed_millis(start),
+            &[KeyValue::new("topic", topition.topic().to_owned())],
+        );
+
+        Ok(produced)
     }
 }
 
@@ -3527,9 +3734,16 @@ impl Storage for Delegate {
         DeleteRecordsConcurrency::serial()
     }
 
-    /// One write at a time, for the reason [`Storage::delete_records_concurrency`] gives above.
+    /// One write at a time, for the reason [`Storage::delete_records_concurrency`] gives above,
+    /// unless the engine shares a write permit with its proxy and has a lake. Then the writes of a
+    /// request take the permit in turn for their transactions, and their commits to the lake,
+    /// which hold no permit, overlap.
     fn produce_concurrency(&self) -> usize {
-        1
+        if self.writes.is_some() && self.lake.is_some() {
+            PRODUCE_CONCURRENCY_WITH_LAKE
+        } else {
+            1
+        }
     }
 
     async fn delete_records(
@@ -5193,6 +5407,14 @@ impl Storage for Delegate {
             }
         };
 
+        // Initialising a transactional producer may abort its open transaction, which writes
+        // control batches as the end of a transaction does.
+        let _produces = match transaction_id {
+            Some(_) => Some(self.produces.write().await),
+            None => None,
+        };
+        let _permit = self.write_permit().await?;
+
         match transaction_id {
             Some(transaction_id) => {
                 let pc = self.connection().await?;
@@ -5775,6 +5997,11 @@ impl Storage for Delegate {
         let start = SystemTime::now();
 
         debug!(cluster = ?self.cluster, transaction_id, producer_id, producer_epoch, committed);
+
+        // The control batches of the end take offsets on the transaction's partitions, so the end
+        // waits for the produces that are storing a batch in the lake to record it.
+        let _produces = self.produces.write().await;
+        let _permit = self.write_permit().await?;
 
         let pc = self.connection().await?;
         let tx = pc.transaction().await?;
@@ -8331,15 +8558,29 @@ mod tests {
             .await?;
         ensure_schema(&db, Duration::from_secs(5)).await?;
 
-        _ = db
-            .connect()?
+        let connection = db.connect()?;
+        _ = connection
             .execute("insert into cluster (name) values ('kept')", ())
+            .await?;
+        _ = connection
+            .execute(
+                "insert into producer_batch (base_sequence, record_count, base_offset) values (4, 2, 9)",
+                (),
+            )
+            .await?;
+        _ = connection
+            .execute(
+                "insert into batch_identity (digest, record_count, base_offset) values ('d', 1, 0)",
+                (),
+            )
             .await?;
 
         ensure_schema(&db, Duration::from_secs(5)).await?;
 
         assert_eq!(recorded_version(&db).await?, Some(SCHEMA_VERSION));
         assert_eq!(1, count(&db, "select count(*) from cluster").await?);
+        assert_eq!(1, count(&db, "select count(*) from producer_batch").await?);
+        assert_eq!(1, count(&db, "select count(*) from batch_identity").await?);
 
         Ok(())
     }
@@ -10123,6 +10364,190 @@ mod tests {
                 .produce(None, &Topition::new("person", 0), unconvertible_person()?)
                 .await?
         );
+
+        Ok(())
+    }
+
+    /// The engine behind the proxy, sharing a write permit as it does in the default mode, with a
+    /// Parquet lake that knows the person schema, and the topics `person`, whose batches go to the
+    /// lake, and `other`, each with one partition.
+    async fn person_delegate_with_lake(directory: &std::path::Path) -> Result<Delegate> {
+        let registry = Registry::builder_try_from_url(&Url::parse("file://../etc/schema")?)
+            .map(|builder| builder.build())?;
+
+        // As in `person_storage_with_lake`: these tests write nothing to the lake.
+        let lake = House::parquet()
+            .location(Url::parse("file://../target")?)
+            .schema_registry(registry.clone())
+            .build()?;
+
+        let busy_timeout = Duration::from_secs(5);
+        let db = libsql::Builder::new_local(directory.join("nisshi.db"))
+            .build()
+            .await?;
+        ensure_schema(&db, busy_timeout).await?;
+
+        let delegate = Delegate {
+            cluster: String::from("nisshi"),
+            node: 111,
+            advertised_listener: Url::parse("tcp://127.0.0.1:9092")?,
+            pool: Pool::builder(ConnectionManager {
+                db: Arc::new(Mutex::new(db)),
+                busy_timeout,
+                synchronous: Synchronous::default(),
+            })
+            .build()?,
+            schemas: Some(registry),
+            lake: Some(lake),
+            vacuum_into: None,
+            maintenance: Arc::new(Semaphore::new(1)),
+            compaction: CompactionMode::default(),
+            batch_dedupe: None,
+            writes: Some(Arc::new(Semaphore::new(1))),
+            topic_locks: Arc::default(),
+            produces: Arc::default(),
+        };
+
+        delegate
+            .register_broker(BrokerRegistrationRequest {
+                broker_id: 111,
+                cluster_id: String::from("nisshi"),
+                incarnation_id: Uuid::new_v4(),
+                rack: None,
+            })
+            .await?;
+
+        // The lake has no schema for `other`, so its batches stay out of the lake.
+        for (name, configs) in [
+            ("person", vec![]),
+            (
+                "other",
+                vec![
+                    CreatableTopicConfig::default()
+                        .name(topic_config::SCHEMA_VALIDATION.into())
+                        .value(Some("false".into())),
+                ],
+            ),
+        ] {
+            _ = delegate
+                .create_topic(
+                    CreatableTopic::default()
+                        .name(name.into())
+                        .num_partitions(1)
+                        .replication_factor(1)
+                        .assignments(Some([].into()))
+                        .configs(Some(configs)),
+                    false,
+                )
+                .await?;
+        }
+
+        Ok(delegate)
+    }
+
+    /// A batch for the lake is recorded only at the offset that the lake stored it at. The first
+    /// transaction finds the offset and records nothing, so a produce that fails after the lake
+    /// stored its batch leaves the offset free, and its retry stores the batch at the same offset,
+    /// which the lake recognises as the batch it has. A second transaction that finds the
+    /// partition at another offset fails and records nothing.
+    #[tokio::test]
+    async fn a_batch_for_the_lake_is_recorded_only_at_the_offset_the_lake_stored_it_at()
+    -> Result<()> {
+        let directory = tempdir()?;
+        let delegate = person_delegate_with_lake(directory.path()).await?;
+        let topition = Topition::new("person", 0);
+        let deflated = unconvertible_person()?;
+        let inflated = inflated::Batch::try_from(&deflated)?;
+
+        let high_watermark = async || {
+            delegate
+                .offset_stage(&topition)
+                .await
+                .map(|stage| stage.high_watermark)
+        };
+
+        assert_matches!(
+            delegate
+                .produce_once(None, &topition, &deflated, &inflated, None)
+                .await?,
+            Produced::StoreInLake { offset: 0, .. }
+        );
+        assert_eq!(0, high_watermark().await?);
+
+        // The retry after a failed second transaction finds the same offset.
+        assert_matches!(
+            delegate
+                .produce_once(None, &topition, &deflated, &inflated, None)
+                .await?,
+            Produced::StoreInLake { offset: 0, .. }
+        );
+
+        assert_matches!(
+            delegate
+                .produce_once(None, &topition, &deflated, &inflated, Some(1))
+                .await,
+            Err(Error::LakeOffsetMoved {
+                stored: 1,
+                offset: 0,
+                ..
+            })
+        );
+        assert_eq!(0, high_watermark().await?);
+
+        assert_matches!(
+            delegate
+                .produce_once(None, &topition, &deflated, &inflated, Some(0))
+                .await?,
+            Produced::At(0)
+        );
+        assert_eq!(1, high_watermark().await?);
+
+        Ok(())
+    }
+
+    /// A produce holds the lock of its topic, and no write permit, for as long as it stores its
+    /// batch in the lake: another produce of the topic waits for it, and a produce of another
+    /// topic does not.
+    #[tokio::test]
+    async fn a_produce_waits_only_for_the_produces_of_its_own_topic() -> Result<()> {
+        let directory = tempdir()?;
+        let delegate = person_delegate_with_lake(directory.path()).await?;
+
+        // The lock that a produce of `person` holds while it stores its batch in the lake.
+        let person = delegate.topic_lock("person")?;
+        let storing = person.lock().await;
+
+        let batch = || {
+            inflated::Batch::builder()
+                .record(Record::builder().value(Some(Bytes::from_static(b"other"))))
+                .build()
+                .and_then(deflated::Batch::try_from)
+        };
+
+        assert_eq!(
+            0,
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                delegate.produce(None, &Topition::new("other", 0), batch()?),
+            )
+            .await
+            .map_err(|_| Error::Message(String::from("waited for another topic")))??
+        );
+
+        let person_topition = Topition::new("person", 0);
+        let waiting = delegate.produce(None, &person_topition, unconvertible_person()?);
+        tokio::pin!(waiting);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut waiting)
+                .await
+                .is_err()
+        );
+
+        drop(storing);
+
+        // The lake refuses the record, which shows that the produce went on once the lock was free.
+        assert!(waiting.await.is_err());
 
         Ok(())
     }

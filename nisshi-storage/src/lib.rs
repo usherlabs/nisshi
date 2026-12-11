@@ -414,6 +414,17 @@ pub enum Error {
     /// An [`offload`]ed task panicked or was cancelled.
     Join(Arc<JoinError>),
 
+    /// A produce stored its batch in the lake at offset `stored` of `topic` and `partition`
+    /// outside the database transaction, and the transaction that records it found the
+    /// partition's next offset at `offset` instead. The broker records nothing, so that the
+    /// offsets of the topic and of the lake table do not disagree.
+    LakeOffsetMoved {
+        topic: String,
+        partition: i32,
+        stored: i64,
+        offset: i64,
+    },
+
     LessThanBaseOffset {
         offset: i64,
         base_offset: i64,
@@ -692,6 +703,7 @@ impl Error {
             | Self::NewerSchema { .. }
             | Self::UnknownSchema { .. }
             | Self::InsufficientCapacity(_)
+            | Self::LakeOffsetMoved { .. }
             | Self::LessThanBaseOffset { .. }
             | Self::LessThanLastOffset { .. }
             | Self::LessThanMaxTime { .. }
