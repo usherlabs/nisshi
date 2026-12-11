@@ -75,6 +75,11 @@ static SEMAPHORE_ACQUIRE_DURATION: LazyLock<Histogram<u64>> = LazyLock::new(|| {
 pub struct SemaphoreProxy<G> {
     storage: G,
     semaphore: Arc<Semaphore>,
+
+    /// The storage takes `semaphore`'s permit itself for the parts of a produce, and of the calls
+    /// that end a transaction, that write, so that a produce does not hold it for the work that
+    /// it does outside the database, such as a commit to the lake.
+    storage_takes_write_permit: bool,
 }
 
 impl<G> SemaphoreProxy<G> {
@@ -82,6 +87,19 @@ impl<G> SemaphoreProxy<G> {
         Self {
             storage,
             semaphore: Arc::new(Semaphore::new(1)),
+            storage_takes_write_permit: false,
+        }
+    }
+
+    /// A proxy whose storage takes the permit of `semaphore` itself for the writes of
+    /// [`Storage::produce`], [`Storage::produce_inflated`], [`Storage::init_producer`] and
+    /// [`Storage::txn_end`], which the proxy passes on without taking it. Every other call takes
+    /// the permit here, as with [`SemaphoreProxy::new`].
+    pub fn sharing_writes(storage: G, semaphore: Arc<Semaphore>) -> Self {
+        Self {
+            storage,
+            semaphore,
+            storage_takes_write_permit: true,
         }
     }
 }
@@ -111,6 +129,22 @@ where
         deflated: deflated::Batch,
         inflated: Option<inflated::Batch>,
     ) -> Result<i64> {
+        if self.storage_takes_write_permit {
+            return match inflated {
+                Some(inflated) => {
+                    self.storage
+                        .produce_inflated(transaction_id, topition, deflated, inflated)
+                        .await
+                }
+
+                None => {
+                    self.storage
+                        .produce(transaction_id, topition, deflated)
+                        .await
+                }
+            };
+        }
+
         let start = SystemTime::now();
 
         let (_permit, inflated) = match inflated {
@@ -212,9 +246,14 @@ where
         DeleteRecordsConcurrency::serial()
     }
 
-    /// One write at a time, as the proxy holds one permit for each call.
+    /// One write at a time, as the proxy holds one permit for each call, unless the storage
+    /// takes the permit itself for the writes of a produce.
     fn produce_concurrency(&self) -> usize {
-        1
+        if self.storage_takes_write_permit {
+            self.storage.produce_concurrency()
+        } else {
+            1
+        }
     }
 
     async fn delete_topic(&self, topic: &TopicId) -> Result<ErrorCode> {
@@ -593,6 +632,18 @@ where
         producer_id: Option<i64>,
         producer_epoch: Option<i16>,
     ) -> Result<ProducerIdResponse> {
+        if self.storage_takes_write_permit {
+            return self
+                .storage
+                .init_producer(
+                    transaction_id,
+                    transaction_timeout_ms,
+                    producer_id,
+                    producer_epoch,
+                )
+                .await;
+        }
+
         let start = SystemTime::now();
         let _permit = self.semaphore.acquire().await.inspect(|_| {
             SEMAPHORE_ACQUIRE_DURATION.record(
@@ -664,6 +715,13 @@ where
         producer_epoch: i16,
         committed: bool,
     ) -> Result<ErrorCode> {
+        if self.storage_takes_write_permit {
+            return self
+                .storage
+                .txn_end(transaction_id, producer_id, producer_epoch, committed)
+                .await;
+        }
+
         let start = SystemTime::now();
         let _permit = self.semaphore.acquire().await.inspect(|_| {
             SEMAPHORE_ACQUIRE_DURATION.record(

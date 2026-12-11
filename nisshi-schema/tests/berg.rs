@@ -97,7 +97,7 @@ async fn lake_store_with_catalog(
     // Build the same catalog (storage factory, path-style pin and all)
     // that nisshi itself uses, rather than re-deriving a `RestCatalogBuilder`
     // call here that could drift from `iceberg_catalog`'s.
-    let catalog = iceberg_catalog(&Url::parse(catalog_uri)?, warehouse.clone()).await?;
+    let catalog = iceberg_catalog(&Url::parse(catalog_uri)?, warehouse.clone(), None).await?;
 
     let namespace_ident = NamespaceIdent::new(namespace.to_owned());
     let results = async {
@@ -275,12 +275,12 @@ mod json {
         let pretty_results = pretty_format_batches(&results)?.to_string();
 
         let expected = vec![
-            "+-----------------------------------------------------------------------------------------+-------+-----------------------------------------+",
-            "| meta                                                                                    | key   | value                                   |",
-            "+-----------------------------------------------------------------------------------------+-------+-----------------------------------------+",
-            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 12321 | {email: alice@example.com, name: alice} |",
-            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 32123 | {email: bob@example.com, name: bob}     |",
-            "+-----------------------------------------------------------------------------------------+-------+-----------------------------------------+",
+            "+-----------------------------------------------------------------------------------------+---------+-----------------------------------------+",
+            "| meta                                                                                    | key     | value                                   |",
+            "+-----------------------------------------------------------------------------------------+---------+-----------------------------------------+",
+            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 12321.0 | {email: alice@example.com, name: alice} |",
+            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 32123.0 | {email: bob@example.com, name: bob}     |",
+            "+-----------------------------------------------------------------------------------------+---------+-----------------------------------------+",
         ];
 
         assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
@@ -447,13 +447,13 @@ mod json {
         let pretty_results = pretty_format_batches(&results)?.to_string();
 
         let expected = vec![
-            "+-----------------------------------------------------------------------------------------+-------+",
-            "| meta                                                                                    | key   |",
-            "+-----------------------------------------------------------------------------------------+-------+",
-            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 12321 |",
-            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 23432 |",
-            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 34543 |",
-            "+-----------------------------------------------------------------------------------------+-------+",
+            "+-----------------------------------------------------------------------------------------+---------+",
+            "| meta                                                                                    | key     |",
+            "+-----------------------------------------------------------------------------------------+---------+",
+            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 12321.0 |",
+            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 23432.0 |",
+            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 34543.0 |",
+            "+-----------------------------------------------------------------------------------------+---------+",
         ];
 
         assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
@@ -532,12 +532,12 @@ mod json {
         let pretty_results = pretty_format_batches(&results)?.to_string();
 
         let expected = vec![
-            "+-----------------------------------------------------------------------------------------+-------+-------------------+",
-            "| meta                                                                                    | key   | value             |",
-            "+-----------------------------------------------------------------------------------------+-------+-------------------+",
-            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 12321 | alice@example.com |",
-            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 32123 | bob@example.com   |",
-            "+-----------------------------------------------------------------------------------------+-------+-------------------+",
+            "+-----------------------------------------------------------------------------------------+---------+-------------------+",
+            "| meta                                                                                    | key     | value             |",
+            "+-----------------------------------------------------------------------------------------+---------+-------------------+",
+            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 12321.0 | alice@example.com |",
+            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 32123.0 | bob@example.com   |",
+            "+-----------------------------------------------------------------------------------------+---------+-------------------+",
         ];
 
         assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
@@ -619,12 +619,12 @@ mod json {
         let pretty_results = pretty_format_batches(&results)?.to_string();
 
         let expected = vec![
-            "+-----------------------------------------------------------------------------------------+-------+-----------+",
-            "| meta                                                                                    | key   | value     |",
-            "+-----------------------------------------------------------------------------------------+-------+-----------+",
-            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 12321 | [a, b, c] |",
-            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 32123 | [p, q, r] |",
-            "+-----------------------------------------------------------------------------------------+-------+-----------+",
+            "+-----------------------------------------------------------------------------------------+---------+-----------+",
+            "| meta                                                                                    | key     | value     |",
+            "+-----------------------------------------------------------------------------------------+---------+-----------+",
+            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 12321.0 | [a, b, c] |",
+            "| {day: 13, month: 2, partition: 32123, timestamp: 2009-02-13T23:31:30+00:00, year: 2009} | 32123.0 | [p, q, r] |",
+            "+-----------------------------------------------------------------------------------------+---------+-----------+",
         ];
 
         assert_eq!(pretty_results.trim().lines().collect::<Vec<_>>(), expected);
@@ -3548,7 +3548,7 @@ mod catalog_connections {
 
         // The namespace is gone, so a test run leaves no namespace behind in
         // the catalog.
-        let catalog = iceberg_catalog(&catalog_url()?, var("ICEBERG_WAREHOUSE").ok()).await?;
+        let catalog = iceberg_catalog(&catalog_url()?, var("ICEBERG_WAREHOUSE").ok(), None).await?;
         assert!(
             !catalog
                 .namespace_exists(&NamespaceIdent::new(namespace.to_owned()))
@@ -3568,7 +3568,7 @@ mod catalog_connections {
         let _guard = init_tracing()?;
 
         let catalog_url = catalog_url()?;
-        let catalog = iceberg_catalog(&catalog_url, var("ICEBERG_WAREHOUSE").ok()).await?;
+        let catalog = iceberg_catalog(&catalog_url, var("ICEBERG_WAREHOUSE").ok(), None).await?;
         let forwarder = CountingForwarder::start(&catalog_url).await?;
 
         let alone = connections_to_store_and_read(&forwarder).await?;

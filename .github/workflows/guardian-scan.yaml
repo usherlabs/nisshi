@@ -103,6 +103,8 @@ jobs:
       is_dependabot: ${{ steps.ctx.outputs.is_dependabot }}
       scan: ${{ steps.ctx.outputs.scan }}
       enforce: ${{ steps.ctx.outputs.enforce }}
+      # The MAE fork does not report pull requests to the upstream Solace FOSSA project.
+      fossa_pr_not_applicable: ${{ github.repository == 'usherlabs/nisshi' && github.event_name == 'pull_request' }}
       fossa_mode: ${{ steps.ctx.outputs.fossa_mode }}
       scan_tag: scan-${{ github.run_id }}
     steps:
@@ -183,7 +185,7 @@ jobs:
   fossa:
     name: FOSSA
     needs: setup
-    if: ${{ fromJSON(needs.setup.outputs.scan) }}
+    if: ${{ fromJSON(needs.setup.outputs.scan) && needs.setup.outputs.fossa_pr_not_applicable != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # A trunk run uploads to Guardian, so it needs guardian-trunk, which only
@@ -439,6 +441,7 @@ jobs:
           IS_DEPENDABOT: ${{ needs.setup.outputs.is_dependabot }}
           R_BUILD: ${{ needs.build.result }}
           R_FOSSA: ${{ needs.fossa.result }}
+          FOSSA_PR_NOT_APPLICABLE: ${{ needs.setup.outputs.fossa_pr_not_applicable }}
           R_PRISMA: ${{ needs.prisma.result }}
           R_GATE: ${{ needs.guardian-gate.result }}
         run: |

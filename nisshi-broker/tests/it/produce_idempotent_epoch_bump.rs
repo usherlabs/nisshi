@@ -438,7 +438,7 @@ macro_rules! engine_tests {
 engine_tests!(in_memory, memory_storage, remembers_batches: true);
 
 #[cfg(feature = "libsql")]
-engine_tests!(lite, lite_storage, remembers_batches: false);
+engine_tests!(lite, lite_storage, remembers_batches: true);
 
 #[cfg(feature = "postgres")]
 engine_tests!(pg, postgres_storage, remembers_batches: false);

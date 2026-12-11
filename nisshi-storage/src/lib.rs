@@ -396,11 +396,34 @@ pub enum Error {
         schema_version: i32,
     },
 
+    /// The database records schema `recorded_version`, which is newer than `schema_version`. A
+    /// broker of `schema_version` doesn't open it, whatever it could use of it.
+    NewerSchema {
+        recorded_version: i32,
+        schema_version: i32,
+    },
+
+    /// The database records schema `recorded_version`, which no release has used.
+    UnknownSchema {
+        recorded_version: i32,
+    },
+
     InsufficientCapacity(#[from] InsufficientCapacity),
     Io(Arc<io::Error>),
 
     /// An [`offload`]ed task panicked or was cancelled.
     Join(Arc<JoinError>),
+
+    /// A produce stored its batch in the lake at offset `stored` of `topic` and `partition`
+    /// outside the database transaction, and the transaction that records it found the
+    /// partition's next offset at `offset` instead. The broker records nothing, so that the
+    /// offsets of the topic and of the lake table do not disagree.
+    LakeOffsetMoved {
+        topic: String,
+        partition: i32,
+        stored: i64,
+        offset: i64,
+    },
 
     LessThanBaseOffset {
         offset: i64,
@@ -597,8 +620,11 @@ impl Error {
     /// broker that replaces it. An [`Error::Join`] of a panicked task is permanent, because the
     /// same input panics the task again.
     ///
-    /// [`Error::Schema`] is permanent, as are its lake I/O failures. A lake write runs after a
-    /// batch took its offset, so a retry can store the batch twice.
+    /// [`Error::Schema`] is transient when [`nisshi_schema::Error::is_transient`] says so: a
+    /// failure of the connection to the lake's catalog or of its server, which a later attempt
+    /// does not share. The batch may have been stored: the resend of an idempotent producer, and
+    /// a resend of the same keys and values with `--key-batch-identity`, are answered with the
+    /// stored batch. Any other lake failure is permanent.
     ///
     /// [`Error::Api`] is not classified here: it carries the code that the engine chose, which
     /// [`Error::error_code`] keeps.
@@ -653,6 +679,8 @@ impl Error {
             #[cfg(feature = "libsql")]
             Self::LibSql(_) => true,
 
+            Self::Schema(error) => error.is_transient(),
+
             #[cfg(feature = "turso")]
             Self::Turso(_) => true,
 
@@ -672,7 +700,10 @@ impl Error {
             | Self::NoEngineForScheme { .. }
             | Self::IncompatibleSchema { .. }
             | Self::OutdatedSchema { .. }
+            | Self::NewerSchema { .. }
+            | Self::UnknownSchema { .. }
             | Self::InsufficientCapacity(_)
+            | Self::LakeOffsetMoved { .. }
             | Self::LessThanBaseOffset { .. }
             | Self::LessThanLastOffset { .. }
             | Self::LessThanMaxTime { .. }
@@ -692,7 +723,6 @@ impl Error {
             | Self::ProgressStyleTemplate(_)
             | Self::Regex(_)
             | Self::SansIo(_)
-            | Self::Schema(_)
             | Self::Rustls(_)
             | Self::SegmentEmpty(_)
             | Self::SegmentMissing { .. }

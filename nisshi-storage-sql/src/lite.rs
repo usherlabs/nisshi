@@ -18,11 +18,12 @@
 
 use crate::{
     database_file,
-    schema::{RecordedSchema, should_create_schema},
+    schema::{RecordedSchema, SchemaAction, schema_action},
     sql::{
         self, Cache, ColumnErrorCount, Query, QueryRow, QueryRowCursor, ROWS_PER_FETCH,
-        consumer_group_select, default_hash, driver::KafkaTimestamp, driver::sqlite::StoredTime,
-        header_fetch, idempotent_epoch_check, idempotent_sequence_check, list_offset,
+        batch_identity_select, consumer_group_select, default_hash, driver::KafkaTimestamp,
+        driver::sqlite::StoredTime, header_fetch, idempotent_epoch_check,
+        idempotent_sequence_check, list_offset, lite_record_rowid_bounds, producer_batch_select,
         producer_epoch_current_for_producer, producer_epoch_for_current_txn, producer_epoch_insert,
         producer_epochs_select, producer_insert, producer_select_for_update, record_fetch,
         remove_comments, result_columns::ResultColumns, topic_by_cluster,
@@ -39,7 +40,7 @@ use bytes::Bytes;
 use deadpool::managed;
 use libsql::{
     Connection, Database, Row, Rows, Statement, Transaction, TransactionBehavior,
-    ffi::SQLITE_CONSTRAINT_UNIQUE,
+    ffi::{SQLITE_BUSY, SQLITE_CONSTRAINT_UNIQUE},
     params::{IntoParams, Params},
 };
 use nisshi_sans_io::topic_config;
@@ -103,7 +104,7 @@ use std::{
     sync::{Arc, LazyLock, Mutex},
     time::{Duration, SystemTime},
 };
-use tokio::{fs::rename, sync::Semaphore, task::JoinSet, time::Instant};
+use tokio::{fs::rename, sync::Semaphore, task::JoinSet, time::Instant, time::sleep};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, instrument, warn};
 use url::Url;
@@ -199,6 +200,40 @@ static SQL_ERROR: LazyLock<Counter<u64>> = LazyLock::new(|| {
         .build()
 });
 
+/// How many partitions a request writes at once when their batches go to the lake, which commits
+/// a batch in a round trip to its catalog.
+const PRODUCE_CONCURRENCY_WITH_LAKE: usize = 8;
+
+/// How long a produce waited for the lock of its topic, which another produce of the topic holds
+/// while it stores its batch in the lake.
+static PRODUCE_TOPIC_WAIT_DURATION: LazyLock<Histogram<u64>> = LazyLock::new(|| {
+    METER
+        .u64_histogram("nisshi_sqlite_produce_topic_wait_duration")
+        .with_unit("ms")
+        .with_description("The time a produce waited for the lock of its topic in milliseconds")
+        .build()
+});
+
+/// How long a produce's transaction waited for the engine's write permit and then ran.
+static PRODUCE_TRANSACTION_DURATION: LazyLock<Histogram<u64>> = LazyLock::new(|| {
+    METER
+        .u64_histogram("nisshi_sqlite_produce_transaction_duration")
+        .with_unit("ms")
+        .with_description(
+            "The time a produce transaction waited for the write permit and ran in milliseconds",
+        )
+        .build()
+});
+
+/// How long a produce took to store its batch in the lake, commit included.
+static PRODUCE_LAKE_STORE_DURATION: LazyLock<Histogram<u64>> = LazyLock::new(|| {
+    METER
+        .u64_histogram("nisshi_sqlite_produce_lake_store_duration")
+        .with_unit("ms")
+        .with_description("The time a produce took to store its batch in the lake in milliseconds")
+        .build()
+});
+
 fn elapsed_millis(start: SystemTime) -> u64 {
     start
         .elapsed()
@@ -236,11 +271,27 @@ impl TryFrom<txn_produce_offset_select_overlapping_txn::Row> for Txn {
     }
 }
 
+/// The write lock was held by another connection for longer than the busy timeout.
+fn is_busy(error: &libsql::Error) -> bool {
+    // The low byte is the primary result code; the rest distinguishes SQLITE_BUSY_RECOVERY and the like.
+    matches!(error, libsql::Error::SqliteFailure(code, _) if code & 0xff == SQLITE_BUSY)
+}
+
 fn is_unique_constraint(error: &libsql::Error) -> bool {
     matches!(
         error,
         libsql::Error::SqliteFailure(SQLITE_CONSTRAINT_UNIQUE, _)
     )
+}
+
+/// What the sequence check of an idempotent batch decides.
+enum IdempotentCheck {
+    /// The batch starts at the producer's next sequence: store it.
+    Append,
+
+    /// The batch repeats a batch that the broker stored: answer its base offset and store
+    /// nothing.
+    Duplicate { base_offset: i64 },
 }
 
 /// LibSQL/SQLite storage engine
@@ -260,12 +311,45 @@ pub(crate) struct Delegate {
 
     maintenance: Arc<Semaphore>,
     compaction: CompactionMode,
+
+    /// How long a stored batch's identity is remembered; `None` when the engine does not look.
+    batch_dedupe: Option<Duration>,
+
+    /// The permit that the engine's writes share with the [`SemaphoreProxy`] in front of it. A
+    /// produce takes it for each of its transactions, and not while it stores a batch in the
+    /// lake. `None` when nothing in front of the engine serialises its calls.
+    writes: Option<Arc<Semaphore>>,
+
+    /// A lock for each topic, which a produce holds from its first transaction to its last, so
+    /// that the batches of a topic are stored in the lake one at a time, in the order of their
+    /// offsets, while the produces of other topics go on.
+    topic_locks: Arc<Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+
+    /// Held shared by each produce, and alone by each call that ends a transaction, whose control
+    /// batches take offsets on partitions that a produce may be storing a batch in the lake for.
+    produces: Arc<tokio::sync::RwLock<()>>,
+}
+
+/// What [`Delegate::produce_in_tx`] did with a batch.
+#[derive(Debug)]
+enum Produced {
+    /// The transaction records the batch at this offset: commit it.
+    At(i64),
+
+    /// The batch goes to the lake at `offset` before anything records it. The transaction has
+    /// written nothing: roll it back, store the batch, and produce it again with `stored` set to
+    /// `offset`.
+    StoreInLake {
+        offset: i64,
+        config: DescribeConfigsResult,
+    },
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct ConnectionManager {
     db: Arc<Mutex<Database>>,
     busy_timeout: Duration,
+    synchronous: Synchronous,
 }
 
 pub(crate) struct PoolConnection {
@@ -318,9 +402,9 @@ impl PoolConnection {
         Ok(())
     }
 
-    async fn synchronous(connection: &Connection) -> Result<()> {
+    async fn synchronous(connection: &Connection, synchronous: Synchronous) -> Result<()> {
         _ = connection
-            .execute("PRAGMA synchronous = normal", ())
+            .execute(synchronous.pragma(), ())
             .await
             .inspect(|rows| debug!(rows))?;
 
@@ -361,17 +445,17 @@ impl PoolConnection {
             .and(Ok(()))
     }
 
-    async fn init(connection: &Connection) -> Result<()> {
+    async fn init(connection: &Connection, synchronous: Synchronous) -> Result<()> {
         Self::journal_mode(connection).await?;
-        Self::synchronous(connection).await?;
+        Self::synchronous(connection, synchronous).await?;
         Self::wal_autocheckpoint(connection).await?;
         Self::journal_size_limit(connection).await?;
         Self::foreign_keys(connection).await?;
         Ok(())
     }
 
-    async fn new(connection: Connection) -> Result<Self> {
-        Self::init(&connection).await?;
+    async fn new(connection: Connection, synchronous: Synchronous) -> Result<Self> {
+        Self::init(&connection, synchronous).await?;
 
         Ok(Self {
             connection,
@@ -661,6 +745,14 @@ impl PoolConnection {
             })
     }
 
+    /// As [`Self::execute`], without logging a failure: the caller decides whether it is an error.
+    async fn try_execute<P>(&self, sql: &str, params: P) -> result::Result<usize, libsql::Error>
+    where
+        P: IntoParams,
+    {
+        self.prepared_statement(sql).await?.execute(params).await
+    }
+
     #[instrument(skip_all)]
     async fn query_opt<P>(&self, sql: &str, params: P) -> result::Result<Option<Row>, libsql::Error>
     where
@@ -755,7 +847,7 @@ impl managed::Manager for ConnectionManager {
 
         connection.busy_timeout(self.busy_timeout)?;
 
-        PoolConnection::new(connection)
+        PoolConnection::new(connection, self.synchronous)
             .await
             .inspect(|_| CONNECT_DURATION.record(elapsed_millis(start), &[]))
     }
@@ -868,7 +960,7 @@ impl Delegate {
         topition: &Topition,
         deflated: &deflated::Batch,
         connection: &PoolConnection,
-    ) -> Result<()> {
+    ) -> Result<IdempotentCheck> {
         let epochs = connection
             .query_first(
                 producer_epochs_select::QUERY,
@@ -930,7 +1022,33 @@ impl Delegate {
                 sequence,
             );
 
-            let increment = idempotent_sequence_check(sequence, deflated)?;
+            let increment = match idempotent_sequence_check(sequence, deflated) {
+                // The batch has a sequence that the producer already used. A client that sent
+                // a batch, timed out or lost the answer, and sent it again gets the answer of
+                // the first send.
+                Err(Error::Api(ErrorCode::DuplicateSequenceNumber)) => {
+                    return connection
+                        .query_first(
+                            producer_batch_select::QUERY,
+                            (
+                                self.cluster.as_str(),
+                                topition.topic(),
+                                topition.partition(),
+                                deflated.producer_id,
+                                deflated.producer_epoch,
+                                deflated.base_sequence,
+                                deflated.last_offset_delta + 1,
+                            ),
+                        )
+                        .await?
+                        .map(|producer_batch_select::Row { base_offset }| {
+                            IdempotentCheck::Duplicate { base_offset }
+                        })
+                        .ok_or(Error::Api(ErrorCode::DuplicateSequenceNumber));
+                }
+
+                otherwise => otherwise?,
+            };
 
             debug!(increment);
 
@@ -951,7 +1069,7 @@ impl Delegate {
                     .await?
             );
 
-            Ok(())
+            Ok(IdempotentCheck::Append)
         } else {
             Err(Error::Api(ErrorCode::UnknownProducerId))
         }
@@ -1011,31 +1129,94 @@ impl Delegate {
             .inspect_err(|err| debug!(transaction_id, ?topition, deflated.producer_id, ?err))
     }
 
+    /// Records the batch of an idempotent producer with the offset it was stored at, and forgets the
+    /// producer's batches beyond the last five.
+    async fn remember_producer_batch(
+        &self,
+        topition: &Topition,
+        deflated: &deflated::Batch,
+        base_offset: i64,
+        connection: &PoolConnection,
+    ) -> Result<()> {
+        _ = connection
+            .execute(
+                sql::PRODUCER_BATCH_INSERT,
+                (
+                    self.cluster.as_str(),
+                    topition.topic(),
+                    topition.partition(),
+                    deflated.producer_id,
+                    deflated.producer_epoch,
+                    deflated.base_sequence,
+                    deflated.last_offset_delta + 1,
+                    base_offset,
+                ),
+            )
+            .await
+            .inspect_err(|err| error!(?err))?;
+
+        _ = connection
+            .execute(
+                sql::PRODUCER_BATCH_PRUNE,
+                (
+                    self.cluster.as_str(),
+                    topition.topic(),
+                    topition.partition(),
+                    deflated.producer_id,
+                    deflated.producer_epoch,
+                ),
+            )
+            .await
+            .inspect_err(|err| error!(?err))?;
+
+        Ok(())
+    }
+
     #[instrument(skip_all)]
     async fn produce_in_tx(
         &self,
         transaction_id: Option<&str>,
         topition: &Topition,
-        deflated: deflated::Batch,
-        inflated: inflated::Batch,
+        deflated: &deflated::Batch,
+        inflated: &inflated::Batch,
+        stored: Option<i64>,
         connection: &PoolConnection,
-    ) -> Result<i64> {
+    ) -> Result<Produced> {
         let start = SystemTime::now();
 
         let topic = topition.topic();
         let partition = topition.partition();
 
+        let mut idempotent = false;
+
         if deflated.is_idempotent() {
-            self.idempotent_message_check(transaction_id, topition, &deflated, connection)
+            match self
+                .idempotent_message_check(transaction_id, topition, deflated, connection)
                 .await
-                .inspect_err(|err| error!(?err))?;
+                .inspect_err(|err| error!(?err))?
+            {
+                IdempotentCheck::Append => idempotent = true,
+
+                IdempotentCheck::Duplicate { base_offset } => {
+                    warn!(
+                        ?topition,
+                        deflated.producer_id,
+                        deflated.producer_epoch,
+                        deflated.base_sequence,
+                        base_offset,
+                        "answered a batch that the broker stored before with its stored offset"
+                    );
+
+                    return Ok(Produced::At(base_offset));
+                }
+            }
         }
 
         if let Some(transaction_id) = transaction_id
             && deflated.is_transactional()
             && !deflated.is_control()
         {
-            self.txn_produce_partition_check(transaction_id, topition, &deflated, connection)
+            self.txn_produce_partition_check(transaction_id, topition, deflated, connection)
                 .await?;
         }
 
@@ -1050,10 +1231,134 @@ impl Delegate {
 
         let limit =
             max_message_bytes::limit(topition.topic(), watermarks.max_message_bytes.as_deref());
-        max_message_bytes::ensure_batch_fits(&deflated, limit)?;
+        max_message_bytes::ensure_batch_fits(deflated, limit)?;
         let watermark_select_for_write::Row { low, high, .. } = watermarks;
 
         debug!(?low, ?high);
+
+        // A batch that this engine stored in the window, sent again as another request or by
+        // another producer, is answered with the offset it was stored at, and stored again by
+        // nothing. A transaction's batch is not looked at: it is not visible before its end.
+        let identity = match self.batch_dedupe {
+            Some(window)
+                if transaction_id.is_none()
+                    && !deflated.is_transactional()
+                    && !deflated.is_control() =>
+            {
+                inflated
+                    .key_identity(topic, partition)
+                    .map(|digest| (digest, window))
+            }
+            _ => None,
+        };
+
+        if let Some((digest, window)) = &identity {
+            let window = format!("-{} seconds", window.as_secs());
+
+            let known = connection
+                .query_first(
+                    batch_identity_select::QUERY,
+                    (
+                        self.cluster.as_str(),
+                        topic,
+                        partition,
+                        digest.as_str(),
+                        window.as_str(),
+                    ),
+                )
+                .await
+                .inspect_err(|err| error!(?err))?;
+
+            if let Some(batch_identity_select::Row { base_offset }) = known {
+                warn!(
+                    ?topition,
+                    deflated.producer_id,
+                    deflated.producer_epoch,
+                    deflated.base_sequence,
+                    base_offset,
+                    "answered a batch with the keys and values of a batch that the broker stored before, with its stored offset"
+                );
+                // The producer counts the batch as delivered, so its sequence has advanced (above) and its
+                // resend is answered from here on like the batch it repeats.
+                if idempotent {
+                    self.remember_producer_batch(topition, deflated, base_offset, connection)
+                        .await?;
+                }
+
+                return Ok(Produced::At(base_offset));
+            }
+        }
+
+        let attributes = BatchAttribute::try_from(inflated.attributes)?;
+
+        // A batch for the lake is stored there before the transaction that records it, so that
+        // the lake's commit holds neither the database write lock nor the engine's write permit.
+        // The first pass stops here having written nothing, and the caller produces the batch
+        // again once the lake has it, at the offset that the lake stored it at.
+        if !attributes.control && self.lake.is_some() {
+            let config = self
+                .describe_config(topic, ConfigResource::Topic, None)
+                .await
+                .inspect_err(|err| error!(?err))?;
+
+            if TopicConfiguration::described(topic, config.clone())?.validates_schema() {
+                let offset = high.unwrap_or_default();
+
+                match stored {
+                    None => {
+                        return Ok(Produced::StoreInLake { offset, config });
+                    }
+
+                    // The topic's lock keeps other produces off the partition while its batch is
+                    // stored, but the batch is in the lake at `stored`: recording it at another
+                    // offset would make the topic and the lake table disagree.
+                    Some(stored) if stored != offset => {
+                        return Err(Error::LakeOffsetMoved {
+                            topic: topic.to_owned(),
+                            partition,
+                            stored,
+                            offset,
+                        });
+                    }
+
+                    Some(_) => {}
+                }
+            } else {
+                lake_skip::warn_once(topic);
+            }
+        }
+
+        if let Some((digest, window)) = &identity {
+            let window = format!("-{} seconds", window.as_secs());
+
+            _ = connection
+                .execute(
+                    sql::BATCH_IDENTITY_INSERT,
+                    (
+                        self.cluster.as_str(),
+                        topic,
+                        partition,
+                        digest.as_str(),
+                        i64::from(deflated.last_offset_delta) + 1,
+                        high.unwrap_or_default(),
+                    ),
+                )
+                .await
+                .inspect_err(|err| error!(?err))?;
+
+            _ = connection
+                .execute(
+                    sql::BATCH_IDENTITY_PRUNE,
+                    (self.cluster.as_str(), topic, partition, window.as_str()),
+                )
+                .await
+                .inspect_err(|err| error!(?err))?;
+        }
+
+        if idempotent {
+            self.remember_producer_batch(topition, deflated, high.unwrap_or_default(), connection)
+                .await?;
+        }
 
         // The producer's batch attributes, validated and normalised. Inflating
         // clears the compression codec (the records are now plaintext), so the
@@ -1061,8 +1366,6 @@ impl Delegate {
         // re-deflates with the codec the producer used, as Kafka does with
         // compression.type=producer.
         let produced_attributes = BatchAttribute::try_from(deflated.attributes).map(i16::from)?;
-
-        let attributes = BatchAttribute::try_from(inflated.attributes)?;
 
         debug!(after_attributes = elapsed_millis(start));
 
@@ -1208,32 +1511,9 @@ impl Delegate {
             .inspect(|n| debug!(?n, after_watermark_update = elapsed_millis(start)))
             .inspect_err(|err| error!(?err))?;
 
-        if !attributes.control
-            && let Some(ref lake) = self.lake
-        {
-            let config = self
-                .describe_config(topition.topic(), ConfigResource::Topic, None)
-                .await
-                .inspect_err(|err| error!(?err))?;
-
-            if TopicConfiguration::described(topition.topic(), config.clone())?.validates_schema() {
-                lake.store(
-                    topition.topic(),
-                    topition.partition(),
-                    high.unwrap_or_default(),
-                    &inflated,
-                    config,
-                )
-                .await
-                .inspect_err(|err| error!(?err))?;
-            } else {
-                lake_skip::warn_once(topition.topic());
-            }
-        }
-
         debug!(after_all_done = elapsed_millis(start));
 
-        Ok(high.unwrap_or_default()).inspect(|_| {
+        Ok(Produced::At(high.unwrap_or_default())).inspect(|_| {
             PRODUCE_IN_TX_DURATION.record(
                 elapsed_millis(start),
                 &[KeyValue::new("cluster_id", self.cluster.clone())],
@@ -1303,9 +1583,25 @@ impl Delegate {
             // while this transaction holds the database write lock.
             let inflated = inflated::Batch::try_from(&batch)?;
 
-            let offset = self
-                .produce_in_tx(Some(transaction_id), &topition, batch, inflated, connection)
-                .await?;
+            // A control batch never goes to the lake, so the transaction records it at once.
+            let offset = match self
+                .produce_in_tx(
+                    Some(transaction_id),
+                    &topition,
+                    &batch,
+                    &inflated,
+                    None,
+                    connection,
+                )
+                .await?
+            {
+                Produced::At(offset) => offset,
+                Produced::StoreInLake { .. } => {
+                    return Err(Error::Message(String::from(
+                        "a control batch was sent to the lake",
+                    )));
+                }
+            };
 
             debug!(offset, ?topition);
 
@@ -1668,6 +1964,14 @@ impl Delegate {
         Ok(())
     }
 
+    /// Deletes the records that retention expires, a window of row ids at a time.
+    ///
+    /// One statement over the whole table holds SQLite's write lock for as long as it reads the table,
+    /// and a produce that waits for that lock longer than the busy timeout fails. On a table of
+    /// gigabytes that is not in the page cache, the read alone takes tens of seconds. A window is a
+    /// few tens of milliseconds, and the pause between windows lets a waiting produce take the lock.
+    /// When the lock stays taken for the busy timeout, the sweep stops with nothing wrong: the next
+    /// run starts again from the oldest record.
     #[instrument(skip(self, now), ret)]
     async fn policy_delete(&self, now: SystemTime) -> Result<u64> {
         let start = SystemTime::now();
@@ -1675,25 +1979,80 @@ impl Delegate {
         let now = to_timestamp(&now)?;
         let retention_ms = u64::try_from(config::DEFAULT_RETENTION.as_millis())?;
 
-        let pc = self.connection().await?;
+        let bounds = self
+            .connection()
+            .await?
+            .query_first(lite_record_rowid_bounds::QUERY, ())
+            .await?
+            .and_then(|lite_record_rowid_bounds::Row { low, high }| low.zip(high));
+        let Some((low, high)) = bounds else {
+            return Ok(0);
+        };
 
-        let by_age = pc
-            .execute(
-                sql::LITE_POLICY_DELETE,
-                (self.cluster.as_str(), now, retention_ms),
-            )
-            .await?;
+        let mut deleted = 0;
+        let mut after = low - 1;
 
-        pc.execute(sql::LITE_POLICY_DELETE_BYTES, [self.cluster.as_str()])
+        while after < high {
+            let upto = after.saturating_add(RETENTION_WINDOW).min(high);
+
+            // Queue behind other local writers before entering SQLite. A slow window can take
+            // longer than busy_timeout; a produce should wait for the permit, not fail with BUSY.
+            let result = {
+                let _permit = self.write_permit().await?;
+                self.connection()
+                    .await?
+                    .try_execute(
+                        sql::LITE_POLICY_DELETE,
+                        (self.cluster.as_str(), now, retention_ms, after, upto),
+                    )
+                    .await
+            };
+            match result {
+                Ok(rows) => deleted += rows as u64,
+
+                Err(err) if is_busy(&err) => {
+                    info!(row_id = after, "retention stopped: the database is locked");
+                    return Ok(deleted);
+                }
+
+                Err(err) => {
+                    error!(?err, sql = sql::LITE_POLICY_DELETE);
+                    return Err(err.into());
+                }
+            }
+
+            after = upto;
+
+            if after < high {
+                sleep(RETENTION_PAUSE).await;
+            }
+        }
+
+        let _permit = self.write_permit().await?;
+        match self
+            .connection()
+            .await?
+            .try_execute(sql::LITE_POLICY_DELETE_BYTES, [self.cluster.as_str()])
             .await
-            .map(|by_bytes| (by_age + by_bytes) as u64)
-            .map_err(Into::into)
-            .inspect(|_| {
-                DELEGATE_REQUEST_DURATION.record(
-                    elapsed_millis(start),
-                    &[PolicyOperation::Delete.attribute()],
-                )
-            })
+        {
+            Ok(rows) => deleted += rows as u64,
+
+            Err(err) if is_busy(&err) => {
+                info!("retention.bytes stopped: the database is locked");
+            }
+
+            Err(err) => {
+                error!(?err, sql = sql::LITE_POLICY_DELETE_BYTES);
+                return Err(err.into());
+            }
+        }
+
+        DELEGATE_REQUEST_DURATION.record(
+            elapsed_millis(start),
+            &[PolicyOperation::Delete.attribute()],
+        );
+
+        Ok(deleted)
     }
 
     async fn topic_with_key<'a>(&self, topic: &'a str) -> Result<(&'a str, Option<&'a str>)> {
@@ -1831,15 +2190,33 @@ impl<C, N, L, D> Builder<C, N, L, D> {
 
 /// The version of the schema that [`DDL`] creates. A database records the version of its schema
 /// in its `nisshi_schema_version` table.
-const SCHEMA_VERSION: i32 = 1;
+///
+/// - Version 1 is the schema of the releases before the `producer_batch` table.
+/// - Version 2 adds the `producer_batch` table, which remembers the last batches of each
+///   idempotent producer.
+/// - Version 3 adds the `batch_identity` table, which remembers the keys-and-values identity of
+///   the batches stored in the last `batch_dedupe` window.
+///
+/// [`migrate_schema`] upgrades a database of an earlier version.
+/// Row ids of `record` that one statement of the retention sweep reads, and so how long the sweep holds the
+/// write lock at a time: 20,000 rows took 5 ms from the page cache and 60 ms from disk, with 1 KB rows.
+const RETENTION_WINDOW: i64 = 20_000;
 
-// The build fails here when someone changes `SCHEMA_VERSION`. In a file with tables but no
-// recorded version, `ensure_schema` creates only the missing tables, and then records
-// `SCHEMA_VERSION`. A new version needs an upgrade step there, because such a file has the
-// tables of version 1.
-const _: () = assert!(SCHEMA_VERSION == 1);
+/// Time between two windows, in which a produce that waits for the write lock takes it.
+const RETENTION_PAUSE: Duration = Duration::from_millis(50);
 
-/// The oldest schema version whose broker can use the schema that [`DDL`] creates.
+const SCHEMA_VERSION: i32 = 3;
+
+// The build fails here when someone changes `SCHEMA_VERSION`. A new version needs a step in
+// `migrate_schema`, and a new digest in `schema_matches_its_version`. In a file with tables but
+// no recorded version, `ensure_schema` creates only the missing tables, and then records
+// `SCHEMA_VERSION`; that is correct only while the tables of the version before are a subset
+// of the tables of `SCHEMA_VERSION`.
+const _: () = assert!(SCHEMA_VERSION == 3);
+
+/// The oldest schema version whose broker can use the schema that [`DDL`] creates. A version 1
+/// broker ignores the `producer_batch` table: it stores batches as before, and a resend that
+/// it stored is then answered as it was before the table, not with the stored offset.
 const OLDEST_COMPATIBLE_SCHEMA_VERSION: i32 = 1;
 
 static DDL: LazyLock<Cache> = LazyLock::new(|| {
@@ -1881,6 +2258,14 @@ static DDL: LazyLock<Cache> = LazyLock::new(|| {
         (
             "040-producer-detail.sql",
             include_sql!("ddl/040-producer-detail.sql"),
+        ),
+        (
+            "040-batch-identity.sql",
+            include_sql!("ddl/040-batch-identity.sql"),
+        ),
+        (
+            "040-producer-batch.sql",
+            include_sql!("ddl/040-producer-batch.sql"),
         ),
         ("040-record.sql", include_sql!("ddl/040-record.sql")),
         ("040-txn-detail.sql", include_sql!("ddl/040-txn-detail.sql")),
@@ -1951,8 +2336,23 @@ async fn ensure_schema(db: &Database, busy_timeout: Duration) -> Result<()> {
     };
     debug!(?recorded);
 
-    if !should_create_schema(recorded, SCHEMA_VERSION)? {
-        return tx.commit().await.map_err(Into::into);
+    match schema_action(recorded, SCHEMA_VERSION)? {
+        SchemaAction::Keep => return tx.commit().await.map_err(Into::into),
+
+        SchemaAction::Migrate { from } => {
+            migrate_schema(&tx, from).await?;
+            tx.commit().await?;
+
+            info!(
+                from_schema_version = from,
+                schema_version = SCHEMA_VERSION,
+                "migrated the schema"
+            );
+
+            return Ok(());
+        }
+
+        SchemaAction::Create => (),
     }
 
     let has_tables = tx
@@ -1990,6 +2390,34 @@ async fn ensure_schema(db: &Database, busy_timeout: Duration) -> Result<()> {
     } else {
         info!(schema_version = SCHEMA_VERSION, "created the schema");
     }
+
+    Ok(())
+}
+
+/// Upgrades the schema of a database that records version `from` to [`SCHEMA_VERSION`], in the
+/// transaction `tx` of the caller. The transaction commits the new tables and the new version
+/// together, so a failed migration leaves the database as it was, and a migrated database
+/// is never migrated again.
+async fn migrate_schema(tx: &Transaction, from: i32) -> Result<()> {
+    match from {
+        1 => {
+            _ = tx.execute(DDL.get("040-producer-batch.sql")?, ()).await?;
+            _ = tx.execute(DDL.get("040-batch-identity.sql")?, ()).await?;
+        }
+
+        2 => {
+            _ = tx.execute(DDL.get("040-batch-identity.sql")?, ()).await?;
+        }
+
+        recorded_version => return Err(Error::UnknownSchema { recorded_version }),
+    }
+
+    _ = tx
+        .execute(
+            SQL.get(sql::NISSHI_SCHEMA_VERSION_UPDATE)?,
+            [SCHEMA_VERSION],
+        )
+        .await?;
 
     Ok(())
 }
@@ -2706,9 +3134,17 @@ impl FromStr for CommunicationMode {
     }
 }
 
+const BATCH_DEDUPE: &str = "batch_dedupe";
 const BUSY_TIMEOUT: &str = "busy_timeout";
 const COMPACTION: &str = "compaction";
 const MODE: &str = "mode";
+const SYNCHRONOUS: &str = "synchronous";
+
+/// What `batch_dedupe` takes. Every example here must parse (see the tests).
+const BATCH_DEDUPE_HINT: &str = "a duration, such as 24h or 90m";
+
+/// What `synchronous` takes. Every value here must parse (see the tests).
+const SYNCHRONOUS_HINT: &str = "normal or full";
 
 /// What `busy_timeout` takes. Every example here must parse (see the tests).
 const BUSY_TIMEOUT_HINT: &str = "a duration, such as 5s or 500ms";
@@ -2726,6 +3162,44 @@ struct LiteOptions {
     busy_timeout: Duration,
     compaction: CompactionMode,
     mode: CommunicationMode,
+
+    /// How long the engine remembers the identity of a stored batch (topic, partition, keys and
+    /// values), to answer a batch that is sent again with the offset it was stored at. `None`
+    /// remembers nothing.
+    batch_dedupe: Option<Duration>,
+
+    synchronous: Synchronous,
+}
+
+/// SQLite's `PRAGMA synchronous` for the engine's connections. With the write-ahead log,
+/// `normal` does not sync the log at a commit, so a power loss can undo the latest commits that
+/// were acknowledged; `full` syncs at each commit.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Synchronous {
+    #[default]
+    Normal,
+    Full,
+}
+
+impl Synchronous {
+    fn pragma(self) -> &'static str {
+        match self {
+            Self::Normal => "PRAGMA synchronous = normal",
+            Self::Full => "PRAGMA synchronous = full",
+        }
+    }
+}
+
+impl FromStr for Synchronous {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "normal" => Ok(Self::Normal),
+            "full" => Ok(Self::Full),
+            otherwise => Err(Error::Message(otherwise.to_owned())),
+        }
+    }
 }
 
 impl Default for LiteOptions {
@@ -2734,6 +3208,8 @@ impl Default for LiteOptions {
             busy_timeout: Duration::from_secs(5),
             compaction: CompactionMode::default(),
             mode: CommunicationMode::default(),
+            batch_dedupe: None,
+            synchronous: Synchronous::default(),
         }
     }
 }
@@ -2769,6 +3245,23 @@ impl LiteOptions {
                 CommunicationMode::from_str(value).ok()
             })?
             .unwrap_or(defaults.mode),
+
+            batch_dedupe: parse_storage_option(
+                storage,
+                BATCH_DEDUPE,
+                BATCH_DEDUPE_HINT,
+                |value| {
+                    human_units::Duration::from_str(value)
+                        .ok()
+                        .map(|duration| duration.0)
+                },
+            )?
+            .or(defaults.batch_dedupe),
+
+            synchronous: parse_storage_option(storage, SYNCHRONOUS, SYNCHRONOUS_HINT, |value| {
+                Synchronous::from_str(value).ok()
+            })?
+            .unwrap_or(defaults.synchronous),
         })
     }
 }
@@ -2783,6 +3276,8 @@ impl Builder<String, i32, Url, Url> {
             busy_timeout,
             compaction,
             mode,
+            batch_dedupe,
+            synchronous,
         } = LiteOptions::parse(&self.storage)?;
 
         let path = env::current_dir()
@@ -2824,6 +3319,7 @@ impl Builder<String, i32, Url, Url> {
                         pool: Pool::builder(ConnectionManager {
                             db: Arc::new(Mutex::new(db)),
                             busy_timeout,
+                            synchronous,
                         })
                         .build()?,
                         schemas: self.schemas,
@@ -2831,6 +3327,10 @@ impl Builder<String, i32, Url, Url> {
                         vacuum_into,
                         maintenance: Arc::new(Semaphore::new(1)),
                         compaction,
+                        batch_dedupe,
+                        writes: None,
+                        topic_locks: Arc::default(),
+                        produces: Arc::default(),
                     };
 
                     server.spawn(async move {
@@ -2878,6 +3378,7 @@ impl Builder<String, i32, Url, Url> {
                 pool: Pool::builder(ConnectionManager {
                     db: Arc::new(Mutex::new(db)),
                     busy_timeout,
+                    synchronous,
                 })
                 .build()?,
                 schemas: self.schemas,
@@ -2885,23 +3386,41 @@ impl Builder<String, i32, Url, Url> {
                 vacuum_into,
                 maintenance: Arc::new(Semaphore::new(1)),
                 compaction,
+                batch_dedupe,
+                writes: None,
+                topic_locks: Arc::default(),
+                produces: Arc::default(),
             }) as Box<dyn Storage>)),
 
-            CommunicationMode::Semaphore => Ok(Arc::new(Box::new(SemaphoreProxy::new(Delegate {
-                cluster: self.cluster,
-                node: self.node,
-                advertised_listener: self.advertised_listener,
-                pool: Pool::builder(ConnectionManager {
-                    db: Arc::new(Mutex::new(db)),
-                    busy_timeout,
-                })
-                .build()?,
-                schemas: self.schemas,
-                lake: self.lake,
-                vacuum_into,
-                maintenance: Arc::new(Semaphore::new(1)),
-                compaction,
-            })) as Box<dyn Storage>)),
+            CommunicationMode::Semaphore => {
+                // The proxy and the engine share one write permit: the proxy takes it for each
+                // call except the writes of a produce, which the engine takes it for itself.
+                let writes = Arc::new(Semaphore::new(1));
+
+                Ok(Arc::new(Box::new(SemaphoreProxy::sharing_writes(
+                    Delegate {
+                        cluster: self.cluster,
+                        node: self.node,
+                        advertised_listener: self.advertised_listener,
+                        pool: Pool::builder(ConnectionManager {
+                            db: Arc::new(Mutex::new(db)),
+                            busy_timeout,
+                            synchronous,
+                        })
+                        .build()?,
+                        schemas: self.schemas,
+                        lake: self.lake,
+                        vacuum_into,
+                        maintenance: Arc::new(Semaphore::new(1)),
+                        compaction,
+                        batch_dedupe,
+                        writes: Some(writes.clone()),
+                        topic_locks: Arc::default(),
+                        produces: Arc::default(),
+                    },
+                    writes,
+                )) as Box<dyn Storage>))
+            }
         }
     }
 }
@@ -2942,10 +3461,13 @@ fn group_detail_with_version(
 }
 
 impl Delegate {
-    /// Writes `deflated` to `topition` in one transaction, with `inflated` as its decoded records,
-    /// or with the records that this decodes from `deflated` when the caller passed none. Both
-    /// produce methods call this, so that each produce decodes, writes and records its duration in
-    /// one place.
+    /// Writes `deflated` to `topition`, with `inflated` as its decoded records, or with the records
+    /// that this decodes from `deflated` when the caller passed none. Both produce methods call
+    /// this, so that each produce decodes, writes and records its duration in one place.
+    ///
+    /// A batch that goes to the lake is stored there between two transactions: the first finds
+    /// its offset and writes nothing, and the second records it at that offset. The topic's lock,
+    /// held throughout, keeps the topic's other produces from taking the offset meanwhile.
     async fn produce_batch(
         &self,
         transaction_id: Option<&str>,
@@ -2953,12 +3475,9 @@ impl Delegate {
         deflated: deflated::Batch,
         inflated: Option<inflated::Batch>,
     ) -> Result<i64> {
-        // This runs while the delegate serves the request, so the wait for a decode permit holds
-        // the engine's single permit. A caller that passes `inflated` skips this decode.
-        //
-        // The batch is inflated before the transaction starts, so the wait
-        // for a decode permit and the decode do not hold a connection or the
-        // database write lock.
+        // The batch is inflated before the produce takes its topic's lock or the write permit, so
+        // the wait for a decode permit and the decode hold neither. A caller that passes
+        // `inflated` skips this decode.
         let inflated = match inflated {
             Some(inflated) => inflated,
             None => inflate(deflated.clone())
@@ -2967,6 +3486,98 @@ impl Delegate {
         };
 
         let start = SystemTime::now();
+        let topic = topition.topic();
+        let partition = topition.partition();
+        let topic_attribute = [KeyValue::new("topic", topic.to_owned())];
+
+        let topic_lock = self.topic_lock(topic)?;
+        let _topic = topic_lock.lock().await;
+        let _produces = self.produces.read().await;
+
+        let topic_wait = elapsed_millis(start);
+        PRODUCE_TOPIC_WAIT_DURATION.record(topic_wait, &topic_attribute);
+
+        let offset = match self
+            .produce_once(transaction_id, topition, &deflated, &inflated, None)
+            .await?
+        {
+            Produced::At(offset) => offset,
+
+            Produced::StoreInLake { offset, config } => {
+                let lake = self.lake.as_ref().ok_or_else(|| {
+                    Error::Message(String::from("a batch was sent to a lake that is not there"))
+                })?;
+
+                let store_start = SystemTime::now();
+
+                lake.store(topic, partition, offset, &inflated, config)
+                    .await
+                    .inspect_err(|err| error!(?err, topic, partition, offset))?;
+
+                let lake_store = elapsed_millis(store_start);
+                PRODUCE_LAKE_STORE_DURATION.record(lake_store, &topic_attribute);
+
+                match self
+                    .produce_once(transaction_id, topition, &deflated, &inflated, Some(offset))
+                    .await?
+                {
+                    Produced::At(recorded) => {
+                        info!(
+                            topic,
+                            partition,
+                            offset = recorded,
+                            topic_wait_ms = topic_wait,
+                            lake_store_ms = lake_store,
+                            elapsed_ms = elapsed_millis(start),
+                            "produced a batch to the lake"
+                        );
+
+                        recorded
+                    }
+
+                    Produced::StoreInLake { .. } => {
+                        return Err(Error::Message(String::from(
+                            "a batch stored in the lake was sent to the lake again",
+                        )));
+                    }
+                }
+            }
+        };
+
+        DELEGATE_REQUEST_DURATION.record(
+            elapsed_millis(start),
+            &[StorageOperation::Produce.attribute()],
+        );
+
+        Ok(offset)
+    }
+
+    /// Returns the lock of `topic`, which every produce of the topic takes.
+    fn topic_lock(&self, topic: &str) -> Result<Arc<tokio::sync::Mutex<()>>> {
+        let mut locks = self.topic_locks.lock()?;
+        Ok(Arc::clone(locks.entry(topic.to_owned()).or_default()))
+    }
+
+    /// Takes the engine's write permit, when it shares one with the proxy in front of it.
+    async fn write_permit(&self) -> Result<Option<tokio::sync::SemaphorePermit<'_>>> {
+        match &self.writes {
+            Some(writes) => writes.acquire().await.map(Some).map_err(Into::into),
+            None => Ok(None),
+        }
+    }
+
+    /// Runs [`Delegate::produce_in_tx`] in one transaction while it holds the write permit, and
+    /// commits the transaction unless the batch has to go to the lake first.
+    async fn produce_once(
+        &self,
+        transaction_id: Option<&str>,
+        topition: &Topition,
+        deflated: &deflated::Batch,
+        inflated: &inflated::Batch,
+        stored: Option<i64>,
+    ) -> Result<Produced> {
+        let start = SystemTime::now();
+        let _permit = self.write_permit().await?;
 
         let pc = self.connection().await?;
 
@@ -2974,8 +3585,8 @@ impl Delegate {
             debug!(after_produce_transaction = elapsed_millis(start));
         })?;
 
-        let high = self
-            .produce_in_tx(transaction_id, topition, deflated, inflated, &pc)
+        let produced = self
+            .produce_in_tx(transaction_id, topition, deflated, inflated, stored, &pc)
             .await
             .inspect(|_| {
                 debug!(after_produce_in_tx = elapsed_millis(start));
@@ -2991,18 +3602,17 @@ impl Delegate {
                 err => error!(?err),
             })?;
 
-        pc.commit(tx)
-            .await
-            .and(Ok(high))
-            .inspect_err(|err| error!(?err))
-            .inspect(|_| {
-                debug!(after_produce_commit = elapsed_millis(start));
+        match produced {
+            Produced::At(_) => pc.commit(tx).await.inspect_err(|err| error!(?err))?,
+            Produced::StoreInLake { .. } => tx.rollback().await.inspect_err(|err| error!(?err))?,
+        }
 
-                DELEGATE_REQUEST_DURATION.record(
-                    elapsed_millis(start),
-                    &[StorageOperation::Produce.attribute()],
-                )
-            })
+        PRODUCE_TRANSACTION_DURATION.record(
+            elapsed_millis(start),
+            &[KeyValue::new("topic", topition.topic().to_owned())],
+        );
+
+        Ok(produced)
     }
 }
 
@@ -3133,9 +3743,16 @@ impl Storage for Delegate {
         DeleteRecordsConcurrency::serial()
     }
 
-    /// One write at a time, for the reason [`Storage::delete_records_concurrency`] gives above.
+    /// One write at a time, for the reason [`Storage::delete_records_concurrency`] gives above,
+    /// unless the engine shares a write permit with its proxy and has a lake. Then the writes of a
+    /// request take the permit in turn for their transactions, and their commits to the lake,
+    /// which hold no permit, overlap.
     fn produce_concurrency(&self) -> usize {
-        1
+        if self.writes.is_some() && self.lake.is_some() {
+            PRODUCE_CONCURRENCY_WITH_LAKE
+        } else {
+            1
+        }
     }
 
     async fn delete_records(
@@ -3274,6 +3891,8 @@ impl Storage for Delegate {
             sql::TXN_OFFSET_COMMIT_TP_DELETE_BY_TOPIC,
             sql::TXN_PRODUCE_OFFSET_DELETE_BY_TOPIC,
             sql::TXN_TOPITION_DELETE_BY_TOPIC,
+            sql::BATCH_IDENTITY_DELETE_BY_TOPIC,
+            sql::PRODUCER_BATCH_DELETE_BY_TOPIC,
             sql::PRODUCER_DETAIL_DELETE_BY_TOPIC,
             sql::TOPITION_DELETE_BY_TOPIC,
         ] {
@@ -4797,6 +5416,14 @@ impl Storage for Delegate {
             }
         };
 
+        // Initialising a transactional producer may abort its open transaction, which writes
+        // control batches as the end of a transaction does.
+        let _produces = match transaction_id {
+            Some(_) => Some(self.produces.write().await),
+            None => None,
+        };
+        let _permit = self.write_permit().await?;
+
         match transaction_id {
             Some(transaction_id) => {
                 let pc = self.connection().await?;
@@ -5379,6 +6006,11 @@ impl Storage for Delegate {
         let start = SystemTime::now();
 
         debug!(cluster = ?self.cluster, transaction_id, producer_id, producer_epoch, committed);
+
+        // The control batches of the end take offsets on the transaction's partitions, so the end
+        // waits for the produces that are storing a batch in the lake to record it.
+        let _produces = self.produces.write().await;
+        let _permit = self.write_permit().await?;
 
         let pc = self.connection().await?;
         let tx = pc.transaction().await?;
@@ -7648,6 +8280,7 @@ mod tests {
         let pool = Pool::builder(ConnectionManager {
             db: Arc::new(Mutex::new(db)),
             busy_timeout: Duration::from_millis(100),
+            synchronous: Synchronous::default(),
         })
         .build()?;
 
@@ -7774,6 +8407,7 @@ mod tests {
         let pool = Pool::builder(ConnectionManager {
             db: Arc::new(Mutex::new(db)),
             busy_timeout: Duration::from_millis(100),
+            synchronous: Synchronous::default(),
         })
         .build()?;
 
@@ -7810,8 +8444,8 @@ mod tests {
         assert_eq!(
             (SCHEMA_VERSION, digest.as_str()),
             (
-                1,
-                "4b97d00984999b16629d9d0a7a6da18e8458adc6a57cd0affa36f407b819d1dd"
+                3,
+                "44f826c15f8e0ab23203c87372a6c0a491236ca59a2c384c5ce3ae2c0702c460"
             )
         );
         Ok(())
@@ -7923,8 +8557,8 @@ mod tests {
         Ok(())
     }
 
-    /// A newer release set up this file with a schema that this release can use. `ensure_schema`
-    /// must leave the tables and the recorded version as they are.
+    /// A file that records this release's version already has its tables. `ensure_schema` must
+    /// leave the tables, their rows and the recorded version as they are.
     #[tokio::test]
     async fn ensure_schema_keeps_a_file_that_records_a_version() -> Result<()> {
         let directory = tempdir()?;
@@ -7933,15 +8567,239 @@ mod tests {
             .await?;
         ensure_schema(&db, Duration::from_secs(5)).await?;
 
-        // This makes the file look as if a newer release set it up.
-        _ = db
-            .connect()?
-            .execute("update nisshi_schema_version set version = 2", ())
+        let connection = db.connect()?;
+        _ = connection
+            .execute("insert into cluster (name) values ('kept')", ())
+            .await?;
+        _ = connection
+            .execute(
+                "insert into producer_batch (base_sequence, record_count, base_offset) values (4, 2, 9)",
+                (),
+            )
+            .await?;
+        _ = connection
+            .execute(
+                "insert into batch_identity (digest, record_count, base_offset) values ('d', 1, 0)",
+                (),
+            )
             .await?;
 
         ensure_schema(&db, Duration::from_secs(5)).await?;
 
-        assert_eq!(recorded_version(&db).await?, Some(2));
+        assert_eq!(recorded_version(&db).await?, Some(SCHEMA_VERSION));
+        assert_eq!(1, count(&db, "select count(*) from cluster").await?);
+        assert_eq!(1, count(&db, "select count(*) from producer_batch").await?);
+        assert_eq!(1, count(&db, "select count(*) from batch_identity").await?);
+
+        Ok(())
+    }
+
+    /// Returns the single number that `sql` selects.
+    async fn count(db: &Database, sql: &str) -> Result<i64> {
+        db.connect()?
+            .query(sql, ())
+            .await?
+            .next()
+            .await?
+            .map(|row| row.get::<i64>(0))
+            .transpose()?
+            .ok_or_else(|| Error::Message(String::from("no row")))
+    }
+
+    /// Makes `db` look as if a release of schema version 1 set it up: no `producer_batch` and
+    /// no `batch_identity` table, and version 1 recorded.
+    async fn downgrade_to_version_1(db: &Database) -> Result<()> {
+        let connection = db.connect()?;
+        _ = connection.execute("drop table batch_identity", ()).await?;
+        _ = connection.execute("drop table producer_batch", ()).await?;
+        _ = connection
+            .execute("update nisshi_schema_version set version = 1", ())
+            .await?;
+        Ok(())
+    }
+
+    /// Makes `db` look as if a release of schema version 2 set it up: no `batch_identity` table.
+    async fn downgrade_to_version_2(db: &Database) -> Result<()> {
+        let connection = db.connect()?;
+        _ = connection.execute("drop table batch_identity", ()).await?;
+        _ = connection
+            .execute("update nisshi_schema_version set version = 2", ())
+            .await?;
+        Ok(())
+    }
+
+    /// A version 2 file is migrated to version 3 once: it gets the `batch_identity` table, keeps
+    /// the `producer_batch` rows and everything else it had, and a second start leaves it alone.
+    #[tokio::test]
+    async fn ensure_schema_migrates_version_2_to_version_3_once_and_keeps_the_data() -> Result<()> {
+        let directory = tempdir()?;
+        let db = libsql::Builder::new_local(directory.path().join("nisshi.db"))
+            .build()
+            .await?;
+        ensure_schema(&db, Duration::from_secs(5)).await?;
+        _ = db
+            .connect()?
+            .execute("insert into cluster (name) values ('before')", ())
+            .await?;
+        _ = db
+            .connect()?
+            .execute(
+                "insert into producer_batch (base_sequence, record_count, base_offset) values (4, 2, 9)",
+                (),
+            )
+            .await?;
+        downgrade_to_version_2(&db).await?;
+
+        ensure_schema(&db, Duration::from_secs(5)).await?;
+
+        assert_eq!(recorded_version(&db).await?, Some(3));
+        assert_eq!(
+            1,
+            count(&db, "select count(*) from cluster where name = 'before'").await?
+        );
+        assert_eq!(
+            1,
+            count(
+                &db,
+                "select count(*) from producer_batch where base_offset = 9"
+            )
+            .await?
+        );
+        assert_eq!(0, count(&db, "select count(*) from batch_identity").await?);
+
+        _ = db
+            .connect()?
+            .execute(
+                "insert into batch_identity (digest, record_count, base_offset) values ('d', 1, 0)",
+                (),
+            )
+            .await?;
+        ensure_schema(&db, Duration::from_secs(5)).await?;
+        assert_eq!(recorded_version(&db).await?, Some(3));
+        assert_eq!(1, count(&db, "select count(*) from batch_identity").await?);
+
+        Ok(())
+    }
+
+    /// A version 1 file is migrated to the current version once: it gets the `producer_batch` and
+    /// `batch_identity` tables, the version is recorded, and the rows it had are still there. A
+    /// second start leaves it as it is.
+    #[tokio::test]
+    async fn ensure_schema_migrates_version_1_once_and_keeps_the_data() -> Result<()> {
+        let directory = tempdir()?;
+        let db = libsql::Builder::new_local(directory.path().join("nisshi.db"))
+            .build()
+            .await?;
+        ensure_schema(&db, Duration::from_secs(5)).await?;
+        _ = db
+            .connect()?
+            .execute("insert into cluster (name) values ('before')", ())
+            .await?;
+        downgrade_to_version_1(&db).await?;
+        assert_eq!(recorded_version(&db).await?, Some(1));
+
+        ensure_schema(&db, Duration::from_secs(5)).await?;
+
+        assert_eq!(recorded_version(&db).await?, Some(SCHEMA_VERSION));
+        assert_eq!(
+            1,
+            count(&db, "select count(*) from cluster where name = 'before'").await?
+        );
+        assert_eq!(0, count(&db, "select count(*) from producer_batch").await?);
+        assert_eq!(0, count(&db, "select count(*) from batch_identity").await?);
+
+        // a row of the new table survives the next start: the migration does not run again
+        _ = db
+            .connect()?
+            .execute(
+                "insert into producer_batch (base_sequence, record_count, base_offset) values (0, 1, 0)",
+                (),
+            )
+            .await?;
+
+        ensure_schema(&db, Duration::from_secs(5)).await?;
+
+        assert_eq!(recorded_version(&db).await?, Some(SCHEMA_VERSION));
+        assert_eq!(1, count(&db, "select count(*) from producer_batch").await?);
+
+        Ok(())
+    }
+
+    /// A migration that fails changes nothing: no table, and the old version.
+    #[tokio::test]
+    async fn failed_migration_leaves_the_file_as_it_was() -> Result<()> {
+        let directory = tempdir()?;
+        let db = libsql::Builder::new_local(directory.path().join("nisshi.db"))
+            .build()
+            .await?;
+        ensure_schema(&db, Duration::from_secs(5)).await?;
+        downgrade_to_version_1(&db).await?;
+
+        // the last statement of the migration fails, after the new table was created
+        _ = db
+            .connect()?
+            .execute(
+                "create trigger refuse_update before update on nisshi_schema_version \
+                 begin select raise(abort, 'refused'); end",
+                (),
+            )
+            .await?;
+        assert!(ensure_schema(&db, Duration::from_secs(5)).await.is_err());
+
+        assert_eq!(recorded_version(&db).await?, Some(1));
+        assert_eq!(
+            0,
+            count(
+                &db,
+                "select count(*) from sqlite_schema where type = 'table' and name in ('producer_batch', 'batch_identity')"
+            )
+            .await?
+        );
+
+        Ok(())
+    }
+
+    /// A version that this release does not know is refused, and the file is not changed.
+    #[tokio::test]
+    async fn ensure_schema_refuses_an_unknown_version_and_leaves_the_file_alone() -> Result<()> {
+        for (version, expected) in [
+            (0, "UnknownSchema"),
+            (4, "NewerSchema"),
+            (99, "NewerSchema"),
+        ] {
+            let directory = tempdir()?;
+            let db = libsql::Builder::new_local(directory.path().join("nisshi.db"))
+                .build()
+                .await?;
+            ensure_schema(&db, Duration::from_secs(5)).await?;
+            _ = db
+                .connect()?
+                .execute(
+                    &format!(
+                        "update nisshi_schema_version set version = {version}, oldest_compatible_version = 1"
+                    ),
+                    (),
+                )
+                .await?;
+
+            let error = ensure_schema(&db, Duration::from_secs(5))
+                .await
+                .expect_err("the version is refused");
+            assert!(
+                format!("{error:?}").starts_with(expected),
+                "{version}: {error:?}"
+            );
+
+            assert_eq!(recorded_version(&db).await?, Some(version));
+            assert_eq!(
+                1,
+                count(
+                    &db,
+                    "select count(*) from sqlite_schema where name = 'producer_batch'"
+                )
+                .await?
+            );
+        }
 
         Ok(())
     }
@@ -8003,21 +8861,20 @@ mod tests {
         Ok(())
     }
 
-    /// A newer release set up this file with a schema that this release can't use. The broker must
-    /// stop at startup with an `IncompatibleSchema` error.
+    /// A newer release set up this file. The broker must stop at startup with a `NewerSchema`
+    /// error.
     #[tokio::test]
-    async fn factory_refuses_a_file_whose_schema_this_release_cannot_use() -> Result<()> {
+    async fn factory_refuses_a_file_whose_schema_is_newer_than_this_release() -> Result<()> {
         let directory = tempdir()?;
         let path = directory.path().join("nisshi.db");
         let db = libsql::Builder::new_local(&path).build().await?;
         ensure_schema(&db, Duration::from_secs(5)).await?;
 
-        // This makes the file look as if a newer release set it up with a schema that this
-        // release can't use.
+        // This makes the file look as if a newer release set it up.
         _ = db
             .connect()?
             .execute(
-                "update nisshi_schema_version set version = 2, oldest_compatible_version = 2",
+                "update nisshi_schema_version set version = 4, oldest_compatible_version = 4",
                 (),
             )
             .await?;
@@ -8040,7 +8897,7 @@ mod tests {
                 failure: StartupFailure::SchemaSetup,
                 source,
                 ..
-            }) => assert_matches!(*source, Error::IncompatibleSchema { .. }),
+            }) => assert_matches!(*source, Error::NewerSchema { .. }),
             Err(err) => panic!("expected the SchemaSetup failure, got {err:?}"),
             Ok(_) => panic!("expected the SchemaSetup failure, got a storage"),
         }
@@ -8051,13 +8908,22 @@ mod tests {
     /// Returns an engine on `db_file` with a registered broker, and one topic with one
     /// partition.
     async fn engine_with_topic(db_file: &str) -> Result<(ArcDynStorage, Topition)> {
+        engine_with_topic_and_options(db_file, "").await
+    }
+
+    /// As [`engine_with_topic`], with the storage URL options in `query`, such as
+    /// `batch_dedupe=24h`.
+    async fn engine_with_topic_and_options(
+        db_file: &str,
+        query: &str,
+    ) -> Result<(ArcDynStorage, Topition)> {
         let cluster = "nisshi";
         let node = 12321;
 
         let engine = Engine::builder()
             .advertised_listener(Url::parse("tcp://127.0.0.1:9092")?)
             .cluster(cluster.to_owned())
-            .storage(Url::parse(&format!("file:///{db_file}"))?)
+            .storage(Url::parse(&format!("file:///{db_file}?{query}"))?)
             .node(node)
             .build()
             .await?;
@@ -8119,6 +8985,588 @@ mod tests {
             .build()
             .and_then(TryInto::try_into)
             .map_err(Into::into)
+    }
+
+    fn idempotent_batch_at(
+        producer: &ProducerIdResponse,
+        sequence: i32,
+        records: i32,
+    ) -> Result<deflated::Batch> {
+        let mut builder = inflated::Batch::builder()
+            .producer_id(producer.id)
+            .producer_epoch(producer.epoch)
+            .base_sequence(sequence)
+            .last_offset_delta(records - 1);
+
+        for offset_delta in 0..records {
+            builder = builder.record(
+                Record::builder()
+                    .offset_delta(offset_delta)
+                    .value(Some(Bytes::from_static(b"idempotent"))),
+            );
+        }
+
+        builder
+            .build()
+            .and_then(TryInto::try_into)
+            .map_err(Into::into)
+    }
+
+    /// A batch is stored, and the broker restarts (the first engine is dropped, and a second one
+    /// opens the same file). The client sends the batch again: the answer is the stored offset,
+    /// and nothing is stored twice.
+    #[tokio::test]
+    async fn resend_after_a_restart_returns_the_stored_offset_and_stores_nothing() -> Result<()> {
+        let _guard = init_tracing()?;
+        let db_file = "resend-after-restart-test.db";
+        let _db_file_guard = DbFileGuard::new(db_file);
+        let (engine, topition) = engine_with_topic(db_file).await?;
+
+        let producer = engine.init_producer(None, 0, Some(-1), Some(-1)).await?;
+        assert_eq!(
+            0,
+            engine
+                .produce(None, &topition, idempotent_batch_at(&producer, 0, 2)?)
+                .await?
+        );
+        assert_eq!(
+            2,
+            engine
+                .produce(None, &topition, idempotent_batch_at(&producer, 2, 3)?)
+                .await?
+        );
+        drop(engine);
+
+        let restarted = Engine::builder()
+            .advertised_listener(Url::parse("tcp://127.0.0.1:9092")?)
+            .cluster("nisshi".to_owned())
+            .storage(Url::parse(&format!("file:///{db_file}"))?)
+            .node(12321)
+            .build()
+            .await?;
+
+        // the client lost the answers: both batches again, newest first
+        assert_eq!(
+            2,
+            restarted
+                .produce(None, &topition, idempotent_batch_at(&producer, 2, 3)?)
+                .await?
+        );
+        assert_eq!(
+            0,
+            restarted
+                .produce(None, &topition, idempotent_batch_at(&producer, 0, 2)?)
+                .await?
+        );
+
+        // the same first sequence with another record count is not a stored batch
+        assert_matches!(
+            restarted
+                .produce(None, &topition, idempotent_batch_at(&producer, 0, 1)?)
+                .await,
+            Err(Error::Api(ErrorCode::DuplicateSequenceNumber))
+        );
+
+        // nothing was stored twice: the next batch follows the five records
+        assert_eq!(
+            5,
+            restarted
+                .produce(None, &topition, idempotent_batch_at(&producer, 5, 1)?)
+                .await?
+        );
+
+        Ok(())
+    }
+
+    /// A batch whose records are keyed as the collectors key a send, `<send id>:<position>`, from
+    /// an idempotent producer.
+    fn keyed_batch_at(
+        producer: &ProducerIdResponse,
+        sequence: i32,
+        send_id: &str,
+        values: &[&'static [u8]],
+        base_timestamp: i64,
+    ) -> Result<deflated::Batch> {
+        let mut builder = inflated::Batch::builder()
+            .producer_id(producer.id)
+            .producer_epoch(producer.epoch)
+            .base_sequence(sequence)
+            .base_timestamp(base_timestamp)
+            .last_offset_delta(i32::try_from(values.len())? - 1);
+
+        for (position, value) in values.iter().enumerate() {
+            builder = builder.record(
+                Record::builder()
+                    .offset_delta(i32::try_from(position)?)
+                    .key(Some(Bytes::from(format!("\"{send_id}:{position}\""))))
+                    .value(Some(Bytes::from_static(value))),
+            );
+        }
+
+        builder
+            .build()
+            .and_then(TryInto::try_into)
+            .map_err(Into::into)
+    }
+
+    async fn stored_records(db_file: &str) -> Result<i64> {
+        let rows = libsql::Builder::new_local(db_file)
+            .build()
+            .await?
+            .connect()?
+            .query("select count(*) from record", ())
+            .await?
+            .next()
+            .await?
+            .map(|row| row.get::<i64>(0))
+            .transpose()?;
+
+        Ok(rows.unwrap_or_default())
+    }
+
+    /// A send that the engine stored comes again as a new request of its producer (new sequence
+    /// numbers, other timestamps), as a request of a producer that started after a restart, and as
+    /// the request that the engine already answered. Each is answered with the offset of the
+    /// first copy, nothing is stored again, and the producers' sequences go on.
+    #[tokio::test]
+    async fn a_send_again_by_a_new_request_or_a_new_producer_is_stored_once() -> Result<()> {
+        let _guard = init_tracing()?;
+        let db_file = "batch-dedupe-resend-test.db";
+        let _db_file_guard = DbFileGuard::new(db_file);
+        let (engine, topition) = engine_with_topic_and_options(db_file, "batch_dedupe=24h").await?;
+        let values = [&b"a"[..], &b"b"[..], &b"c"[..]];
+
+        let first = engine.init_producer(None, 0, Some(-1), Some(-1)).await?;
+        assert_eq!(
+            0,
+            engine
+                .produce(
+                    None,
+                    &topition,
+                    keyed_batch_at(&first, 0, "send-a", &values, 1_000)?
+                )
+                .await?
+        );
+
+        // a new request of the same producer: the next sequence
+        assert_eq!(
+            0,
+            engine
+                .produce(
+                    None,
+                    &topition,
+                    keyed_batch_at(&first, 3, "send-a", &values, 5_000)?
+                )
+                .await?
+        );
+        // the engine answered that request already, and the client asks again
+        assert_eq!(
+            0,
+            engine
+                .produce(
+                    None,
+                    &topition,
+                    keyed_batch_at(&first, 3, "send-a", &values, 6_000)?
+                )
+                .await?
+        );
+        // the producer's sequence went on over the batch that was not stored
+        assert_eq!(
+            3,
+            engine
+                .produce(
+                    None,
+                    &topition,
+                    keyed_batch_at(&first, 6, "send-b", &values[..1], 7_000)?
+                )
+                .await?
+        );
+
+        // a producer that started after a restart
+        let second = engine.init_producer(None, 0, Some(-1), Some(-1)).await?;
+        assert_ne!(first.id, second.id);
+        assert_eq!(
+            0,
+            engine
+                .produce(
+                    None,
+                    &topition,
+                    keyed_batch_at(&second, 0, "send-a", &values, 9_000)?
+                )
+                .await?
+        );
+        assert_eq!(
+            4,
+            engine
+                .produce(
+                    None,
+                    &topition,
+                    keyed_batch_at(&second, 3, "send-c", &values[..2], 9_500)?
+                )
+                .await?
+        );
+
+        assert_eq!(6, stored_records(db_file).await?);
+
+        Ok(())
+    }
+
+    /// Our keys carry the id of a send: the same values under the keys of another send, or in
+    /// another partition's topic, are another batch. A batch with a record without a key is
+    /// never recognised.
+    #[tokio::test]
+    async fn the_same_values_under_other_keys_or_without_keys_are_stored() -> Result<()> {
+        let _guard = init_tracing()?;
+        let db_file = "batch-dedupe-keys-test.db";
+        let _db_file_guard = DbFileGuard::new(db_file);
+        let (engine, topition) = engine_with_topic_and_options(db_file, "batch_dedupe=24h").await?;
+        let values = [&b"a"[..], &b"b"[..]];
+
+        let producer = engine.init_producer(None, 0, Some(-1), Some(-1)).await?;
+        assert_eq!(
+            0,
+            engine
+                .produce(
+                    None,
+                    &topition,
+                    keyed_batch_at(&producer, 0, "send-a", &values, 1_000)?
+                )
+                .await?
+        );
+        assert_eq!(
+            2,
+            engine
+                .produce(
+                    None,
+                    &topition,
+                    keyed_batch_at(&producer, 2, "send-b", &values, 1_000)?
+                )
+                .await?
+        );
+        // without keys: twice
+        assert_eq!(
+            4,
+            engine
+                .produce(None, &topition, idempotent_batch_at(&producer, 4, 2)?)
+                .await?
+        );
+        assert_eq!(
+            6,
+            engine
+                .produce(None, &topition, idempotent_batch_at(&producer, 6, 2)?)
+                .await?
+        );
+
+        assert_eq!(8, stored_records(db_file).await?);
+
+        Ok(())
+    }
+
+    /// The identity is persisted: a send that the engine stored before a restart is recognised
+    /// after it. Without the option the engine remembers nothing, as before.
+    #[tokio::test]
+    async fn the_identity_survives_a_restart_and_is_off_without_the_option() -> Result<()> {
+        let _guard = init_tracing()?;
+        let values = [&b"a"[..], &b"b"[..]];
+
+        for (db_file, query, stored) in [
+            ("batch-dedupe-restart-on-test.db", "batch_dedupe=1h", 2),
+            ("batch-dedupe-restart-off-test.db", "", 4),
+        ] {
+            let _db_file_guard = DbFileGuard::new(db_file);
+            let (engine, topition) = engine_with_topic_and_options(db_file, query).await?;
+            let first = engine.init_producer(None, 0, Some(-1), Some(-1)).await?;
+            assert_eq!(
+                0,
+                engine
+                    .produce(
+                        None,
+                        &topition,
+                        keyed_batch_at(&first, 0, "send-a", &values, 1_000)?
+                    )
+                    .await?
+            );
+            drop(engine);
+
+            let restarted = Engine::builder()
+                .advertised_listener(Url::parse("tcp://127.0.0.1:9092")?)
+                .cluster("nisshi".to_owned())
+                .storage(Url::parse(&format!("file:///{db_file}?{query}"))?)
+                .node(12321)
+                .build()
+                .await?;
+            let second = restarted.init_producer(None, 0, Some(-1), Some(-1)).await?;
+            let offset = restarted
+                .produce(
+                    None,
+                    &topition,
+                    keyed_batch_at(&second, 0, "send-a", &values, 9_000)?,
+                )
+                .await?;
+
+            assert_eq!(if stored == 2 { 0 } else { 2 }, offset, "{query}");
+            assert_eq!(stored, stored_records(db_file).await?, "{query}");
+        }
+
+        Ok(())
+    }
+
+    /// A send older than the window is forgotten: a copy of it is a new batch, and its old
+    /// identity is replaced, not kept beside it.
+    #[tokio::test]
+    async fn an_identity_older_than_the_window_is_forgotten() -> Result<()> {
+        let _guard = init_tracing()?;
+        let db_file = "batch-dedupe-window-test.db";
+        let _db_file_guard = DbFileGuard::new(db_file);
+        let (engine, topition) = engine_with_topic_and_options(db_file, "batch_dedupe=24h").await?;
+        let values = [&b"a"[..], &b"b"[..]];
+
+        let producer = engine.init_producer(None, 0, Some(-1), Some(-1)).await?;
+        assert_eq!(
+            0,
+            engine
+                .produce(
+                    None,
+                    &topition,
+                    keyed_batch_at(&producer, 0, "send-a", &values, 1_000)?
+                )
+                .await?
+        );
+        assert_eq!(
+            0,
+            engine
+                .produce(
+                    None,
+                    &topition,
+                    keyed_batch_at(&producer, 2, "send-a", &values, 2_000)?
+                )
+                .await?
+        );
+
+        execute_on(
+            db_file,
+            "update batch_identity set created_at = datetime('now', '-25 hours')",
+            (),
+        )
+        .await?;
+
+        assert_eq!(
+            2,
+            engine
+                .produce(
+                    None,
+                    &topition,
+                    keyed_batch_at(&producer, 4, "send-a", &values, 3_000)?
+                )
+                .await?
+        );
+        assert_eq!(4, stored_records(db_file).await?);
+
+        let rows = libsql::Builder::new_local(db_file)
+            .build()
+            .await?
+            .connect()?
+            .query("select count(*) from batch_identity", ())
+            .await?
+            .next()
+            .await?
+            .map(|row| row.get::<i64>(0))
+            .transpose()?;
+        assert_eq!(Some(1), rows);
+
+        Ok(())
+    }
+
+    /// Inserts `rows` records of 100 bytes into the topic of `topition`, at the offsets from `first_offset` and with
+    /// the record timestamp `timestamp`, in one statement.
+    async fn insert_backlog(
+        db_file: &str,
+        first_offset: i64,
+        rows: i64,
+        timestamp: i64,
+    ) -> Result<()> {
+        execute_on(
+            db_file,
+            "with recursive n(i) as (select 0 union all select i + 1 from n where i + 1 < ?1) \
+             insert into record (topition, offset_id, attributes, timestamp, v) \
+             select (select min(id) from topition), ?2 + i, 0, ?3, zeroblob(100) from n",
+            (rows, first_offset, timestamp),
+        )
+        .await
+    }
+
+    fn millis_ago(age: Duration) -> Result<i64> {
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
+        Ok(i64::try_from((now - age).as_millis())?)
+    }
+
+    /// The default retention is seven days. Expired records and records that retention keeps alternate in
+    /// blocks that do not line up with the sweep's windows, so a window holds both and a block spans windows.
+    #[tokio::test]
+    async fn retention_deletes_the_expired_records_window_by_window_and_keeps_the_rest()
+    -> Result<()> {
+        let _guard = init_tracing()?;
+        let db_file = "retention-windows-test.db";
+        let _db_file_guard = DbFileGuard::new(db_file);
+        let (engine, _) = engine_with_topic(db_file).await?;
+
+        let old = millis_ago(Duration::from_secs(30 * 86_400))?;
+        let recent = millis_ago(Duration::from_secs(60))?;
+
+        insert_backlog(db_file, 0, 45_000, old).await?;
+        insert_backlog(db_file, 45_000, 10_000, recent).await?;
+        insert_backlog(db_file, 55_000, 5_000, old).await?;
+        insert_backlog(db_file, 60_000, 10_000, recent).await?;
+
+        engine.maintain(SystemTime::now()).await?;
+
+        assert_eq!(20_000, stored_records(db_file).await?);
+        let expired = libsql::Builder::new_local(db_file)
+            .build()
+            .await?
+            .connect()?
+            .query("select count(*) from record where timestamp = ?1", [old])
+            .await?
+            .next()
+            .await?
+            .map(|row| row.get::<i64>(0))
+            .transpose()?;
+        assert_eq!(Some(0), expired);
+
+        Ok(())
+    }
+
+    /// A sweep that cannot get the write lock stops without an error and deletes nothing. The next run, with the
+    /// lock free, deletes what retention expires.
+    #[tokio::test]
+    async fn retention_that_finds_the_database_locked_stops_and_the_next_run_deletes() -> Result<()>
+    {
+        let _guard = init_tracing()?;
+        let db_file = "retention-locked-test.db";
+        let _db_file_guard = DbFileGuard::new(db_file);
+        let (engine, _) = engine_with_topic_and_options(db_file, "busy_timeout=100ms").await?;
+        insert_backlog(
+            db_file,
+            0,
+            30_000,
+            millis_ago(Duration::from_secs(30 * 86_400))?,
+        )
+        .await?;
+
+        let holder = libsql::Builder::new_local(db_file)
+            .build()
+            .await?
+            .connect()?;
+        _ = holder.execute("begin immediate", ()).await?;
+
+        engine.maintain(SystemTime::now()).await?;
+        assert_eq!(30_000, stored_records(db_file).await?);
+
+        _ = holder.execute("rollback", ()).await?;
+
+        engine.maintain(SystemTime::now()).await?;
+        assert_eq!(0, stored_records(db_file).await?);
+
+        Ok(())
+    }
+
+    /// A produce that waits for the write lock longer than the busy timeout fails. The sweep of a backlog
+    /// holds the lock one window at a time, so produces during the sweep wait for a window, not for the table.
+    /// The busy timeout here is far below the time one statement over the whole backlog takes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn produces_during_the_retention_sweep_of_a_large_backlog_do_not_fail() -> Result<()> {
+        let _guard = init_tracing()?;
+        let db_file = "retention-and-produce-test.db";
+        let _db_file_guard = DbFileGuard::new(db_file);
+        let (engine, topition) =
+            engine_with_topic_and_options(db_file, "busy_timeout=150ms").await?;
+        let values = [&b"a"[..], &b"b"[..]];
+        let producer = engine.init_producer(None, 0, Some(-1), Some(-1)).await?;
+
+        insert_backlog(
+            db_file,
+            1_000_000,
+            600_000,
+            millis_ago(Duration::from_secs(30 * 86_400))?,
+        )
+        .await?;
+        assert_eq!(600_000, stored_records(db_file).await?);
+
+        let sweep = {
+            let engine = engine.clone();
+            tokio::spawn(async move { engine.maintain(SystemTime::now()).await })
+        };
+
+        // The sweep is under way, and with one statement over the backlog it holds the lock by now.
+        sleep(Duration::from_millis(100)).await;
+
+        let mut sequence = 0;
+        let mut produced = 0;
+        while !sweep.is_finished() {
+            let batch = keyed_batch_at(
+                &producer,
+                sequence,
+                &format!("send-{sequence}"),
+                &values,
+                millis_ago(Duration::ZERO)?,
+            )?;
+            _ = engine.produce(None, &topition, batch).await?;
+            sequence += 2;
+            produced += 2;
+            sleep(Duration::from_millis(5)).await;
+        }
+        sweep.await??;
+
+        assert!(
+            produced >= 20,
+            "the sweep ended before 10 produces: {produced}"
+        );
+        assert_eq!(
+            produced,
+            stored_records(db_file).await?,
+            "only the produced records remain"
+        );
+
+        Ok(())
+    }
+
+    /// Only the last five batches of a producer on a partition are kept, as in Kafka.
+    #[tokio::test]
+    async fn only_the_last_five_batches_of_a_producer_are_kept() -> Result<()> {
+        let _guard = init_tracing()?;
+        let db_file = "resend-last-five-test.db";
+        let _db_file_guard = DbFileGuard::new(db_file);
+        let (engine, topition) = engine_with_topic(db_file).await?;
+
+        let producer = engine.init_producer(None, 0, Some(-1), Some(-1)).await?;
+        for sequence in 0..7 {
+            assert_eq!(
+                i64::from(sequence),
+                engine
+                    .produce(
+                        None,
+                        &topition,
+                        idempotent_batch_at(&producer, sequence, 1)?
+                    )
+                    .await?
+            );
+        }
+
+        // sequences 2 to 6 are kept
+        assert_eq!(
+            2,
+            engine
+                .produce(None, &topition, idempotent_batch_at(&producer, 2, 1)?)
+                .await?
+        );
+        assert_matches!(
+            engine
+                .produce(None, &topition, idempotent_batch_at(&producer, 1, 1)?)
+                .await,
+            Err(Error::Api(ErrorCode::DuplicateSequenceNumber))
+        );
+
+        Ok(())
     }
 
     /// An epoch below the limit bumps. At the limit, a fresh InitProducerId moves the
@@ -8277,7 +9725,7 @@ mod tests {
             .await?
             .connect()?;
 
-        PoolConnection::new(connection).await
+        PoolConnection::new(connection, Synchronous::default()).await
     }
 
     /// Each row that a read returns holds its own values. A libSQL `Row` reads from the
@@ -8925,6 +10373,190 @@ mod tests {
                 .produce(None, &Topition::new("person", 0), unconvertible_person()?)
                 .await?
         );
+
+        Ok(())
+    }
+
+    /// The engine behind the proxy, sharing a write permit as it does in the default mode, with a
+    /// Parquet lake that knows the person schema, and the topics `person`, whose batches go to the
+    /// lake, and `other`, each with one partition.
+    async fn person_delegate_with_lake(directory: &std::path::Path) -> Result<Delegate> {
+        let registry = Registry::builder_try_from_url(&Url::parse("file://../etc/schema")?)
+            .map(|builder| builder.build())?;
+
+        // As in `person_storage_with_lake`: these tests write nothing to the lake.
+        let lake = House::parquet()
+            .location(Url::parse("file://../target")?)
+            .schema_registry(registry.clone())
+            .build()?;
+
+        let busy_timeout = Duration::from_secs(5);
+        let db = libsql::Builder::new_local(directory.join("nisshi.db"))
+            .build()
+            .await?;
+        ensure_schema(&db, busy_timeout).await?;
+
+        let delegate = Delegate {
+            cluster: String::from("nisshi"),
+            node: 111,
+            advertised_listener: Url::parse("tcp://127.0.0.1:9092")?,
+            pool: Pool::builder(ConnectionManager {
+                db: Arc::new(Mutex::new(db)),
+                busy_timeout,
+                synchronous: Synchronous::default(),
+            })
+            .build()?,
+            schemas: Some(registry),
+            lake: Some(lake),
+            vacuum_into: None,
+            maintenance: Arc::new(Semaphore::new(1)),
+            compaction: CompactionMode::default(),
+            batch_dedupe: None,
+            writes: Some(Arc::new(Semaphore::new(1))),
+            topic_locks: Arc::default(),
+            produces: Arc::default(),
+        };
+
+        delegate
+            .register_broker(BrokerRegistrationRequest {
+                broker_id: 111,
+                cluster_id: String::from("nisshi"),
+                incarnation_id: Uuid::new_v4(),
+                rack: None,
+            })
+            .await?;
+
+        // The lake has no schema for `other`, so its batches stay out of the lake.
+        for (name, configs) in [
+            ("person", vec![]),
+            (
+                "other",
+                vec![
+                    CreatableTopicConfig::default()
+                        .name(topic_config::SCHEMA_VALIDATION.into())
+                        .value(Some("false".into())),
+                ],
+            ),
+        ] {
+            _ = delegate
+                .create_topic(
+                    CreatableTopic::default()
+                        .name(name.into())
+                        .num_partitions(1)
+                        .replication_factor(1)
+                        .assignments(Some([].into()))
+                        .configs(Some(configs)),
+                    false,
+                )
+                .await?;
+        }
+
+        Ok(delegate)
+    }
+
+    /// A batch for the lake is recorded only at the offset that the lake stored it at. The first
+    /// transaction finds the offset and records nothing, so a produce that fails after the lake
+    /// stored its batch leaves the offset free, and its retry stores the batch at the same offset,
+    /// which the lake recognises as the batch it has. A second transaction that finds the
+    /// partition at another offset fails and records nothing.
+    #[tokio::test]
+    async fn a_batch_for_the_lake_is_recorded_only_at_the_offset_the_lake_stored_it_at()
+    -> Result<()> {
+        let directory = tempdir()?;
+        let delegate = person_delegate_with_lake(directory.path()).await?;
+        let topition = Topition::new("person", 0);
+        let deflated = unconvertible_person()?;
+        let inflated = inflated::Batch::try_from(&deflated)?;
+
+        let high_watermark = async || {
+            delegate
+                .offset_stage(&topition)
+                .await
+                .map(|stage| stage.high_watermark)
+        };
+
+        assert_matches!(
+            delegate
+                .produce_once(None, &topition, &deflated, &inflated, None)
+                .await?,
+            Produced::StoreInLake { offset: 0, .. }
+        );
+        assert_eq!(0, high_watermark().await?);
+
+        // The retry after a failed second transaction finds the same offset.
+        assert_matches!(
+            delegate
+                .produce_once(None, &topition, &deflated, &inflated, None)
+                .await?,
+            Produced::StoreInLake { offset: 0, .. }
+        );
+
+        assert_matches!(
+            delegate
+                .produce_once(None, &topition, &deflated, &inflated, Some(1))
+                .await,
+            Err(Error::LakeOffsetMoved {
+                stored: 1,
+                offset: 0,
+                ..
+            })
+        );
+        assert_eq!(0, high_watermark().await?);
+
+        assert_matches!(
+            delegate
+                .produce_once(None, &topition, &deflated, &inflated, Some(0))
+                .await?,
+            Produced::At(0)
+        );
+        assert_eq!(1, high_watermark().await?);
+
+        Ok(())
+    }
+
+    /// A produce holds the lock of its topic, and no write permit, for as long as it stores its
+    /// batch in the lake: another produce of the topic waits for it, and a produce of another
+    /// topic does not.
+    #[tokio::test]
+    async fn a_produce_waits_only_for_the_produces_of_its_own_topic() -> Result<()> {
+        let directory = tempdir()?;
+        let delegate = person_delegate_with_lake(directory.path()).await?;
+
+        // The lock that a produce of `person` holds while it stores its batch in the lake.
+        let person = delegate.topic_lock("person")?;
+        let storing = person.lock().await;
+
+        let batch = || {
+            inflated::Batch::builder()
+                .record(Record::builder().value(Some(Bytes::from_static(b"other"))))
+                .build()
+                .and_then(deflated::Batch::try_from)
+        };
+
+        assert_eq!(
+            0,
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                delegate.produce(None, &Topition::new("other", 0), batch()?),
+            )
+            .await
+            .map_err(|_| Error::Message(String::from("waited for another topic")))??
+        );
+
+        let person_topition = Topition::new("person", 0);
+        let waiting = delegate.produce(None, &person_topition, unconvertible_person()?);
+        tokio::pin!(waiting);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut waiting)
+                .await
+                .is_err()
+        );
+
+        drop(storing);
+
+        // The lake refuses the record, which shows that the produce went on once the lock was free.
+        assert!(waiting.await.is_err());
 
         Ok(())
     }

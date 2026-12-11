@@ -14,7 +14,7 @@ version.workspace = true
 [features]
 default = ["delta", "iceberg", "parquet"]
 delta = ["dep:arrow", "dep:buoyant_kernel_derive", "dep:deltalake", "dep:datafusion", "dep:parquet"]
-iceberg = ["dep:arrow", "dep:iceberg-catalog-rest", "dep:iceberg-datafusion", "dep:iceberg", "dep:iceberg-storage-opendal", "dep:datafusion", "dep:parquet"]
+iceberg = ["dep:arrow", "dep:iceberg-catalog-rest", "dep:iceberg-datafusion", "dep:iceberg", "dep:iceberg-storage-opendal", "dep:datafusion", "dep:parquet", "dep:sha2"]
 parquet = ["dep:arrow", "dep:parquet"]
 
 
@@ -56,6 +56,7 @@ rhai-rand.workspace = true
 rhai.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2 = { workspace = true, optional = true }
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

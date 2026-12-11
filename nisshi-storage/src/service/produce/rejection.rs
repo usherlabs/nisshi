@@ -175,6 +175,18 @@ mod tests {
         );
     }
 
+    /// A lake failure that a later attempt shares, such as a batch that the lake can't encode, is
+    /// not retried.
+    #[test]
+    fn a_lake_error_that_no_attempt_cures_is_unknown_server_error() {
+        assert_eq!(
+            ErrorCode::UnknownServerError,
+            storage_error_code(&Error::Schema(std::sync::Arc::new(
+                nisshi_schema::Error::BuilderExhausted
+            )))
+        );
+    }
+
     /// A backend failure may clear, so the producer retries it.
     #[test]
     fn transient_storage_errors_are_kafka_storage_error() {

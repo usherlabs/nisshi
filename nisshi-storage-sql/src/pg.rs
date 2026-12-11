@@ -6257,8 +6257,13 @@ pub(crate) mod tests {
         let connection = storage.connection().await?;
 
         let mut failures = Vec::new();
-        // PostgreSQL doesn't run the vacuum query, which calls SQLite's pragmas.
-        let skipped = [maintain_vacuum::QUERY.key()];
+        // PostgreSQL doesn't run the vacuum query, which calls SQLite's pragmas, nor the
+        // queries of the SQLite-only producer_batch and batch_identity tables.
+        let skipped = [
+            maintain_vacuum::QUERY.key(),
+            sql::batch_identity_select::QUERY.key(),
+            sql::producer_batch_select::QUERY.key(),
+        ];
         let checks = RowCheck::in_folders(&["sql", "pg"], &skipped);
 
         for check in &checks {

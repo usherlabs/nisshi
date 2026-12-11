@@ -221,6 +221,18 @@ impl From<DataFusionError> for Error {
     }
 }
 
+impl Error {
+    /// Whether the failure is of the connection to the lake or of the lake's server, which a later
+    /// attempt does not share: the client of the broker may send the batch again.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            #[cfg(feature = "iceberg")]
+            Self::Iceberg(error) => lake::catalog_retry::is_transient(error),
+            _ => false,
+        }
+    }
+}
+
 #[cfg(feature = "iceberg")]
 impl From<::iceberg::Error> for Error {
     fn from(value: ::iceberg::Error) -> Self {
@@ -679,6 +691,29 @@ impl AsArrow for Registry {
                 )
             })
             .inspect_err(|err| debug!(?err))
+    }
+}
+
+#[cfg(feature = "iceberg")]
+impl Registry {
+    /// Represent a Batch in the Arrow columnar data format with the fields of each
+    /// record's value as top-level columns. Only topics with a JSON Schema support this.
+    pub(crate) async fn as_flat_arrow(
+        &self,
+        topic: &str,
+        partition: i32,
+        batch: &Batch,
+        lake_type: lake::LakeHouseType,
+    ) -> Result<RecordBatch> {
+        let Some(Schema::Json(schema)) = self.schema(topic).await? else {
+            return Err(Error::Message(format!(
+                "flat columns need a JSON Schema for topic {topic}"
+            )));
+        };
+
+        let record_batch = self.as_arrow(topic, partition, batch, lake_type).await?;
+
+        schema.flatten(record_batch)
     }
 }
 
