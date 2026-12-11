@@ -35,6 +35,10 @@ fi
 # check that fails on an outage would stop every PR from entering the queue. The
 # trunk run after the merge still enforces.
 if [ "${IS_TRUNK:-}" != "true" ]; then
+  if [ "${FOSSA_PR_NOT_APPLICABLE:-}" = true ] && [ "${R_FOSSA:-}" = skipped ]; then
+    echo "::notice::FOSSA not applicable: usherlabs/nisshi PRs do not report to the upstream Solace project."
+    exit 0
+  fi
   if [ "${R_FOSSA:-}" != "success" ]; then
     echo "::warning::fossa = ${R_FOSSA:-} - report-only off trunk, so not blocking; see the FOSSA job log."
   fi
