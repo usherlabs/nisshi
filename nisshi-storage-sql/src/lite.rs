@@ -1979,13 +1979,13 @@ impl Delegate {
         let now = to_timestamp(&now)?;
         let retention_ms = u64::try_from(config::DEFAULT_RETENTION.as_millis())?;
 
-        let pc = self.connection().await?;
-
-        let Some((low, high)) = pc
+        let bounds = self
+            .connection()
+            .await?
             .query_first(lite_record_rowid_bounds::QUERY, ())
             .await?
-            .and_then(|lite_record_rowid_bounds::Row { low, high }| low.zip(high))
-        else {
+            .and_then(|lite_record_rowid_bounds::Row { low, high }| low.zip(high));
+        let Some((low, high)) = bounds else {
             return Ok(0);
         };
 
@@ -1995,13 +1995,19 @@ impl Delegate {
         while after < high {
             let upto = after.saturating_add(RETENTION_WINDOW).min(high);
 
-            match pc
-                .try_execute(
-                    sql::LITE_POLICY_DELETE,
-                    (self.cluster.as_str(), now, retention_ms, after, upto),
-                )
-                .await
-            {
+            // Queue behind other local writers before entering SQLite. A slow window can take
+            // longer than busy_timeout; a produce should wait for the permit, not fail with BUSY.
+            let result = {
+                let _permit = self.write_permit().await?;
+                self.connection()
+                    .await?
+                    .try_execute(
+                        sql::LITE_POLICY_DELETE,
+                        (self.cluster.as_str(), now, retention_ms, after, upto),
+                    )
+                    .await
+            };
+            match result {
                 Ok(rows) => deleted += rows as u64,
 
                 Err(err) if is_busy(&err) => {
@@ -2022,7 +2028,10 @@ impl Delegate {
             }
         }
 
-        match pc
+        let _permit = self.write_permit().await?;
+        match self
+            .connection()
+            .await?
             .try_execute(sql::LITE_POLICY_DELETE_BYTES, [self.cluster.as_str()])
             .await
         {
