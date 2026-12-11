@@ -605,9 +605,7 @@ async fn non_txn_idempotent_resend_returns_the_stored_offset(
     let init_producer_id = InitProducerIdService {
         storage: storage.clone(),
     };
-    let produce = ProduceService {
-        storage: storage.clone(),
-    };
+    let produce = ProduceService::new(storage.clone()).with_validation();
 
     let mut producers = Vec::new();
     for _ in 0..2 {
@@ -628,7 +626,11 @@ async fn non_txn_idempotent_resend_returns_the_stored_offset(
     let (first, second) = (producers[0], producers[1]);
 
     async fn send(
-        produce: &ProduceService<impl Storage + Clone>,
+        produce: &impl rama::Service<
+            RequestInput<ProduceRequest>,
+            Output = ProduceResponse,
+            Error = nisshi_storage::Error,
+        >,
         topic: &str,
         producer_id: i64,
         base_sequence: i32,

@@ -15,6 +15,7 @@
 //! What a SQL engine does at startup with the schema version that its database records.
 
 use nisshi_storage::{Error, Result};
+#[cfg(any(feature = "postgres", test))]
 use tracing::info;
 
 /// The schema version that a database records in its `nisshi_schema_version` table.
@@ -75,6 +76,7 @@ pub(crate) fn should_create_schema(
 
 /// What a SQL engine that upgrades its own schema does with the schema that its database
 /// records.
+#[cfg(any(feature = "libsql", test))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SchemaAction {
     /// The database records no version: create the schema.
@@ -93,6 +95,7 @@ pub(crate) enum SchemaAction {
 /// [`Error::UnknownSchema`] for a version below 1. The engine does not open such a database,
 /// whatever its `oldest_compatible_version` says: it can't know what the schema holds, and a
 /// broker that writes to it might break what a newer broker relies on.
+#[cfg(any(feature = "libsql", test))]
 pub(crate) fn schema_action(
     recorded: Option<RecordedSchema>,
     schema_version: i32,

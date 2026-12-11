@@ -28,13 +28,19 @@ use crate::{
 
 use arrow::{
     array::{
-        Array, ArrayBuilder, ArrayRef, BooleanBuilder, Float64Builder, Int64Builder, ListBuilder,
-        NullBuilder, StringBuilder, StructArray, StructBuilder, make_array,
+        ArrayBuilder, BooleanBuilder, Float64Builder, Int64Builder, ListBuilder, NullBuilder,
+        StringBuilder, StructBuilder,
     },
+    datatypes::{DataType, Field, FieldRef, Fields, Schema as ArrowSchema},
+    record_batch::RecordBatch,
+};
+
+#[cfg(any(feature = "iceberg", test))]
+use arrow::{
+    array::{Array, ArrayRef, StructArray, make_array},
     buffer::NullBuffer,
     compute::{CastOptions, cast_with_options},
-    datatypes::{DataType, Field, FieldRef, Fields, Schema as ArrowSchema, TimeUnit},
-    record_batch::RecordBatch,
+    datatypes::TimeUnit,
 };
 
 use chrono::{DateTime, Datelike};
@@ -767,12 +773,14 @@ impl AsArrow for Schema {
 
 /// The Arrow type of a `type: string` column with `format: date-time`. The time zone is
 /// spelled as Iceberg spells it for `timestamptz`, so the column is written as that type.
+#[cfg(any(feature = "iceberg", test))]
 fn timestamp_data_type() -> DataType {
     DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into()))
 }
 
 /// Gives `column` a null wherever `nulls` has one, as the children of a null struct are
 /// not null themselves.
+#[cfg(any(feature = "iceberg", test))]
 fn with_parent_nulls(column: &ArrayRef, nulls: Option<&NullBuffer>) -> Result<ArrayRef> {
     if nulls.is_none() {
         return Ok(column.clone());
@@ -787,6 +795,7 @@ fn with_parent_nulls(column: &ArrayRef, nulls: Option<&NullBuffer>) -> Result<Ar
         .map_err(Into::into)
 }
 
+#[cfg(any(feature = "iceberg", test))]
 impl Schema {
     /// Replaces the `value` column of `record_batch` by the columns of its fields, so that
     /// the fields of a record are top-level columns next to `meta` and `key`. A field that

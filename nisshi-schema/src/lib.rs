@@ -694,7 +694,7 @@ impl AsArrow for Registry {
     }
 }
 
-#[cfg(any(feature = "parquet", feature = "iceberg", feature = "delta"))]
+#[cfg(feature = "iceberg")]
 impl Registry {
     /// Represent a Batch in the Arrow columnar data format with the fields of each
     /// record's value as top-level columns. Only topics with a JSON Schema support this.
