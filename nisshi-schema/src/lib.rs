@@ -221,6 +221,18 @@ impl From<DataFusionError> for Error {
     }
 }
 
+impl Error {
+    /// Whether the failure is of the connection to the lake or of the lake's server, which a later
+    /// attempt does not share: the client of the broker may send the batch again.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            #[cfg(feature = "iceberg")]
+            Self::Iceberg(error) => lake::catalog_retry::is_transient(error),
+            _ => false,
+        }
+    }
+}
+
 #[cfg(feature = "iceberg")]
 impl From<::iceberg::Error> for Error {
     fn from(value: ::iceberg::Error) -> Self {
